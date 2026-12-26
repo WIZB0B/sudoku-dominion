@@ -1,0 +1,3 @@
+# Copy to .dev.vars for local wrangler / vite dev
+# Compute SHA-256 hex digest of this value and store it in Supabase public.system_config ('worker_settlement_secret')
+WORKER_SETTLEMENT_SECRET=sd_settle_replace_with_random_48_char_hex

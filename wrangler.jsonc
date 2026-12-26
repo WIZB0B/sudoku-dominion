@@ -1,0 +1,45 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "sudoku-dominion",
+  "main": "./src/worker/index.ts",
+  "compatibility_date": "2026-12-17",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "assets": {
+    "not_found_handling": "single-page-application",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "vars": {
+    "SUPABASE_URL": "https://qekxpirwnqghlilcycfn.supabase.co",
+    "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_Apyug7vLdRZF7spOZH6xuQ_zfFweZmR"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MATCH_ROOM",
+        "class_name": "MatchRoomDO"
+      },
+      {
+        "name": "MATCHMAKING",
+        "class_name": "MatchmakingDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["MatchRoomDO", "MatchmakingDO"]
+    }
+  ]
+}
