@@ -2,53 +2,76 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Bot,
   Crown,
+  Flame,
   Globe,
   KeyRound,
   Loader2,
+  Medal,
+  Send,
   ShieldCheck,
   Swords,
   Trophy,
   Users,
+  Zap,
 } from 'lucide-react';
-import { TACTICAL_CARDS, validateDeck } from '../../shared/cards';
+import { validateDeck } from '../../shared/cards';
 import type { Difficulty, MultiplayerRulesMode, QueueType } from '../../shared/types';
 import {
   fetchLeaderboard,
   fetchRecentMatches,
+  getTabSessionKey,
   type MatchHistoryRow,
+  type OnlinePresenceUser,
   type PlayerProfile,
 } from '../services/supabaseClient';
-import { connectQueueSocket, createMultiplayerRoom } from '../services/multiplayerSocket';
+import {
+  connectQueueSocket,
+  createMultiplayerRoomInstant,
+  type RoomLaunchSpec,
+} from '../services/multiplayerSocket';
+import {
+  ArcadeButton,
+  HoloBattleCard,
+  SpotlightCard,
+} from './ui/ArcadePrimitives';
 
 export interface MultiplayerHubProps {
   profile: PlayerProfile;
+  onlineUsers: OnlinePresenceUser[];
   defaultTab?: 'casual' | 'ranked' | 'private';
-  onEnterRoom: (roomCode: string, autoSpawnBot?: boolean) => void;
+  onEnterRoom: (spec: RoomLaunchSpec) => void;
+  onInstantChallenge: (user: OnlinePresenceUser) => void;
   onOpenFriends: () => void;
+  onOpenArmory: () => void;
 }
 
 export const MultiplayerHub: React.FC<MultiplayerHubProps> = ({
   profile,
+  onlineUsers,
   defaultTab = 'casual',
   onEnterRoom,
+  onInstantChallenge,
   onOpenFriends,
+  onOpenArmory,
 }) => {
   const [tab, setTab] = useState<'casual' | 'ranked' | 'private'>(defaultTab);
   const [rulesMode, setRulesMode] = useState<MultiplayerRulesMode>('dominion');
   const [difficulty, setDifficulty] = useState<Difficulty>('medium');
   const [cardsEnabled, setCardsEnabled] = useState<boolean>(true);
   const [joinCodeInput, setJoinCodeInput] = useState<string>('');
-  const [creatingRoom, setCreatingRoom] = useState<boolean>(false);
 
-  // Queue state
+  // Matchmaking radar state
   const [queuingType, setQueuingType] = useState<'casual' | 'ranked' | null>(null);
   const [queueSeconds, setQueueSeconds] = useState<number>(0);
   const [activeInQueue, setActiveInQueue] = useState<number>(1);
   const queueHandleRef = useRef<ReturnType<typeof connectQueueSocket> | null>(null);
 
-  // Live Supabase Ranked Leaderboard & Match Ledger
+  // Standings & Recent Duels
   const [leaderboard, setLeaderboard] = useState<PlayerProfile[]>([]);
   const [recentMatches, setRecentMatches] = useState<MatchHistoryRow[]>([]);
+
+  const mySessionKey = getTabSessionKey();
+  const liveChallengers = onlineUsers.filter((u) => u.sessionKey !== mySessionKey);
 
   useEffect(() => {
     setTab(defaultTab);
@@ -79,19 +102,29 @@ export const MultiplayerHub: React.FC<MultiplayerHubProps> = ({
     setQueuingType(qType);
     setQueueSeconds(0);
 
+    const targetMode = qType === 'ranked' ? 'dominion' : rulesMode;
+    const targetDiff = qType === 'ranked' ? 'hard' : difficulty;
+
     queueHandleRef.current = connectQueueSocket({
       playerId: profile.id,
       handle: profile.handle,
       mmr: profile.mmr,
       queueType: qType,
-      rulesMode: qType === 'ranked' ? 'dominion' : rulesMode,
-      difficulty: qType === 'ranked' ? 'hard' : difficulty,
+      rulesMode: targetMode,
+      difficulty: targetDiff,
       onQueued: (count) => setActiveInQueue(count),
-      onMatchFound: ({ roomCode, autoBot }) => {
+      onMatchFound: ({ roomCode, queueType, rulesMode: foundMode, difficulty: foundDiff, autoBot }) => {
         setQueuingType(null);
         queueHandleRef.current?.leave();
         queueHandleRef.current = null;
-        onEnterRoom(roomCode, autoBot);
+        onEnterRoom({
+          roomCode,
+          queueType: queueType ?? qType,
+          rulesMode: foundMode ?? targetMode,
+          difficulty: foundDiff ?? targetDiff,
+          cardsEnabled: true,
+          autoBot,
+        });
       },
     });
   };
@@ -102,73 +135,110 @@ export const MultiplayerHub: React.FC<MultiplayerHubProps> = ({
     setQueuingType(null);
   };
 
-  const handleCreatePrivateRoom = async (queueType: QueueType = 'private', autoBot = false) => {
-    setCreatingRoom(true);
-    try {
-      const { roomCode } = await createMultiplayerRoom({
-        queueType,
-        rulesMode,
-        difficulty,
-        cardsEnabled,
-      });
-      onEnterRoom(roomCode, autoBot);
-    } finally {
-      setCreatingRoom(false);
-    }
+  const handleInstantCreateRoom = (queueType: QueueType = 'private', autoBot = false) => {
+    const spec = createMultiplayerRoomInstant({
+      queueType,
+      rulesMode,
+      difficulty,
+      cardsEnabled,
+    });
+    onEnterRoom({ ...spec, autoBot });
   };
 
   const rankedDeck = validateDeck(profile.equipped_cards, true);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.35rem' }}>
-      {/* Mode Sub-Tabs */}
-      <div
-        className="glass-panel"
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.2rem' }}>
+      {/* Arena Header & Mode Switcher */}
+      <SpotlightCard
+        accentColor="var(--crest-cyan)"
         style={{
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
           flexWrap: 'wrap',
           gap: '1rem',
+          borderColor: 'var(--border-strong)',
         }}
       >
         <div>
-          <h1 style={{ fontSize: '1.6rem', fontWeight: 800 }}>Real-Time Multiplayer Arena</h1>
-          <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)' }}>
-            Authoritative Cloudflare Durable Objects rooms (&lt;20ms move validation, hidden
-            server-only solutions) + live Supabase Ranked ladder.
-          </p>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <span className="badge" style={{ borderColor: 'var(--crest-cyan)', color: 'var(--crest-cyan)' }}>
+              <Zap size={11} /> Instant Live PvP
+            </span>
+            <span className="badge tabular-nums" style={{ color: 'var(--accent-secondary)' }}>
+              <Crown size={11} /> {profile.rank_tier} • {profile.mmr} MMR
+            </span>
+          </div>
+          <h1 className="arcade-title" style={{ fontSize: '1.55rem', fontWeight: 800, marginTop: '0.3rem' }}>
+            PvP Battle Arena
+          </h1>
         </div>
 
-        <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            className={tab === 'casual' ? 'primary-btn' : 'secondary-btn'}
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <ArcadeButton
+            variant={tab === 'casual' ? 'cyan' : 'neutral'}
+            size="sm"
             onClick={() => setTab('casual')}
           >
-            <Globe size={15} /> Public Casual
-          </button>
-          <button
-            type="button"
-            className={tab === 'ranked' ? 'primary-btn' : 'secondary-btn'}
+            <Globe size={15} /> Casual Match
+          </ArcadeButton>
+          <ArcadeButton
+            variant={tab === 'ranked' ? 'gold' : 'neutral'}
+            size="sm"
             onClick={() => setTab('ranked')}
           >
             <Trophy size={15} /> Ranked Ladder
-          </button>
-          <button
-            type="button"
-            className={tab === 'private' ? 'primary-btn' : 'secondary-btn'}
+          </ArcadeButton>
+          <ArcadeButton
+            variant={tab === 'private' ? 'emerald' : 'neutral'}
+            size="sm"
             onClick={() => setTab('private')}
           >
-            <KeyRound size={15} /> Private Rooms & Friends
-          </button>
+            <KeyRound size={15} /> Friend Rooms
+          </ArcadeButton>
         </div>
-      </div>
+      </SpotlightCard>
 
-      {/* Active Matchmaking Queue Banner */}
+      {/* Instant Live Contenders Challenge Strip */}
+      {liveChallengers.length > 0 && (
+        <SpotlightCard
+          accentColor="#34d399"
+          style={{
+            padding: '0.85rem 1.1rem',
+            borderColor: 'rgba(52, 211, 153, 0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '0.75rem',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+            <span className="online-pulse-dot" />
+            <span className="arcade-title" style={{ fontWeight: 800, fontSize: '0.92rem' }}>
+              Players Ready in Lobby ({liveChallengers.length})
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+            {liveChallengers.slice(0, 4).map((u) => (
+              <ArcadeButton
+                key={u.sessionKey}
+                variant="emerald"
+                size="sm"
+                onClick={() => onInstantChallenge(u)}
+              >
+                <Send size={13} /> Duel {u.handle}
+              </ArcadeButton>
+            ))}
+          </div>
+        </SpotlightCard>
+      )}
+
+      {/* Active Matchmaking Radar Banner */}
       {queuingType && (
-        <div
-          className="glass-panel"
+        <SpotlightCard
+          accentColor="var(--accent-primary)"
           style={{
             borderColor: 'var(--accent-primary)',
             display: 'flex',
@@ -178,283 +248,332 @@ export const MultiplayerHub: React.FC<MultiplayerHubProps> = ({
             gap: '1rem',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.8rem' }}>
-            <Loader2 size={24} color="var(--accent-primary)" className="spin" />
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
+            <Loader2 size={26} color="var(--accent-primary)" className="spin" />
             <div>
-              <div style={{ fontWeight: 800, fontSize: '1.05rem' }}>
-                Searching {queuingType.toUpperCase()} Global Queue... ({queueSeconds}s)
+              <div className="arcade-title" style={{ fontWeight: 800, fontSize: '1.08rem' }}>
+                Scanning {queuingType.toUpperCase()} Arena... ({queueSeconds}s)
               </div>
-              <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                {activeInQueue} solver(s) connected to MatchmakingDO • Open a 2nd browser tab to match
-                live, or launch an instant Rival Bot duel!
+              <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                {activeInQueue} contender(s) searching • Match locks automatically on rival connect, or spar an AI Rival right now!
               </div>
             </div>
           </div>
 
           <div style={{ display: 'flex', gap: '0.55rem' }}>
-            <button
-              type="button"
-              className="secondary-btn"
+            <ArcadeButton
+              variant="gold"
+              size="sm"
               onClick={() => queueHandleRef.current?.sparBotNow()}
             >
-              <Bot size={15} /> Spar Rival Bot Now
-            </button>
-            <button type="button" className="danger-btn" onClick={cancelQueue}>
+              <Bot size={15} /> Battle Rival Bot Now
+            </ArcadeButton>
+            <ArcadeButton variant="crimson" size="sm" onClick={cancelQueue}>
               Cancel
-            </button>
+            </ArcadeButton>
           </div>
-        </div>
+        </SpotlightCard>
       )}
 
-      {/* Main Queue / Room Config + Leaderboard Split */}
+      {/* Main Arena Staging + Trophy Standings Split */}
       <div
         style={{
           display: 'grid',
           gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))',
-          gap: '1.25rem',
+          gap: '1.2rem',
           alignItems: 'start',
         }}
       >
-        {/* Left Card: Selected Queue / Room Controls */}
+        {/* TAB 1: PUBLIC CASUAL */}
         {tab === 'casual' && (
-          <div className="glass-panel" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          <SpotlightCard style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span className="badge">Unranked Global Matchmaking</span>
-              <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                {profile.casual_wins} Casual Wins
-              </span>
+              <span className="badge">Global Unranked Duel</span>
+              <span className="badge tabular-nums">{profile.casual_wins} Wins</span>
             </div>
-            <h2 style={{ fontSize: '1.3rem', fontWeight: 800 }}>Public Casual Queue</h2>
-            <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              Experiment with Tactical Glyph loadouts and contest shared 3×3 Sectors against players
-              worldwide without MMR pressure.
-            </p>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
-              <div>
-                <label style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
-                  Preferred Format
-                </label>
-                <select
-                  value={rulesMode}
-                  onChange={(e) => setRulesMode(e.target.value as MultiplayerRulesMode)}
-                  style={{
-                    width: '100%',
-                    marginTop: '4px',
-                    padding: '0.55rem',
-                    borderRadius: '10px',
-                    background: 'var(--surface-2)',
-                    color: 'var(--text-primary)',
-                    border: '1px solid var(--border-subtle)',
-                  }}
+            <div>
+              <h2 className="arcade-title" style={{ fontSize: '1.3rem', fontWeight: 800 }}>
+                Casual Battle Queue
+              </h2>
+              <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginTop: '3px' }}>
+                Capture 3×3 Sectors on a shared board or race head-to-head with full Tactical Cards enabled.
+              </p>
+            </div>
+
+            {/* Tactile Format Pills */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+              <span style={{ fontSize: '0.73rem', fontWeight: 800, textTransform: 'uppercase', color: 'var(--text-secondary)', letterSpacing: '0.06em' }}>
+                Battle Rules
+              </span>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem' }}>
+                <button
+                  type="button"
+                  onClick={() => setRulesMode('dominion')}
+                  className={`tool-btn ${rulesMode === 'dominion' ? 'active' : ''}`}
+                  style={{ padding: '0.65rem 0.5rem' }}
                 >
-                  <option value="dominion">Dominion Control (Shared Grid)</option>
-                  <option value="sprint">Parallel Sprint (Separate Grids)</option>
-                </select>
+                  <span style={{ fontWeight: 800, fontSize: '0.82rem' }}>Dominion</span>
+                  <span style={{ fontSize: '0.64rem', opacity: 0.85 }}>Shared 9×9 Turf War</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRulesMode('sprint')}
+                  className={`tool-btn ${rulesMode === 'sprint' ? 'active' : ''}`}
+                  style={{ padding: '0.65rem 0.5rem' }}
+                >
+                  <span style={{ fontWeight: 800, fontSize: '0.82rem' }}>Sprint Race</span>
+                  <span style={{ fontSize: '0.64rem', opacity: 0.85 }}>Separate Identical Grids</span>
+                </button>
               </div>
-              <div>
-                <label style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
-                  Puzzle Grade
-                </label>
-                <select
-                  value={difficulty}
-                  onChange={(e) => setDifficulty(e.target.value as Difficulty)}
-                  style={{
-                    width: '100%',
-                    marginTop: '4px',
-                    padding: '0.55rem',
-                    borderRadius: '10px',
-                    background: 'var(--surface-2)',
-                    color: 'var(--text-primary)',
-                    border: '1px solid var(--border-subtle)',
-                  }}
-                >
-                  <option value="easy">Easy</option>
-                  <option value="medium">Medium</option>
-                  <option value="hard">Hard</option>
-                </select>
+            </div>
+
+            {/* Tactile Difficulty Pills */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+              <span style={{ fontSize: '0.73rem', fontWeight: 800, textTransform: 'uppercase', color: 'var(--text-secondary)', letterSpacing: '0.06em' }}>
+                Grid Grade
+              </span>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.45rem' }}>
+                {(
+                  [
+                    { id: 'easy', label: 'Easy (40)' },
+                    { id: 'medium', label: 'Med (33)' },
+                    { id: 'hard', label: 'Hard (28)' },
+                  ] as const
+                ).map((d) => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    onClick={() => setDifficulty(d.id)}
+                    className={`tool-btn ${difficulty === d.id ? 'active' : ''}`}
+                    style={{ padding: '0.55rem 0.35rem' }}
+                  >
+                    <span style={{ fontWeight: 800, fontSize: '0.8rem' }}>{d.label}</span>
+                  </button>
+                ))}
               </div>
             </div>
 
             <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="primary-btn"
+              <ArcadeButton
+                variant="gold"
+                size="lg"
+                shimmer
                 style={{ flex: 1 }}
                 disabled={queuingType !== null}
                 onClick={() => startMatchmaking('casual')}
               >
-                <Swords size={16} /> Find Casual Match
-              </button>
-              <button
-                type="button"
-                className="secondary-btn"
-                disabled={creatingRoom}
-                onClick={() => handleCreatePrivateRoom('casual', true)}
+                <Swords size={17} /> Find Match
+              </ArcadeButton>
+              <ArcadeButton
+                variant="cyan"
+                size="lg"
+                onClick={() => handleInstantCreateRoom('casual', true)}
               >
-                <Bot size={16} /> Instant Bot Duel
-              </button>
+                <Bot size={17} /> Bot Duel
+              </ArcadeButton>
             </div>
-          </div>
+          </SpotlightCard>
         )}
 
+        {/* TAB 2: RANKED LADDER */}
         {tab === 'ranked' && (
-          <div className="glass-panel" style={{ display: 'flex', flexDirection: 'column', gap: '1rem', borderColor: 'var(--border-strong)' }}>
+          <SpotlightCard
+            accentColor="#f59e0b"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '1rem',
+              borderColor: 'var(--border-strong)',
+            }}
+          >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span className="badge" style={{ color: 'var(--accent-secondary)' }}>
+              <span className="badge" style={{ color: '#facc15', borderColor: '#f59e0b' }}>
                 <Crown size={12} /> {profile.rank_tier} • {profile.mmr} MMR
               </span>
-              <span className="tabular-nums" style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                {profile.ranked_wins}W – {profile.ranked_losses}L (Streak: {profile.win_streak})
+              <span className="badge tabular-nums">
+                {profile.ranked_wins}W – {profile.ranked_losses}L • {profile.win_streak}🔥
               </span>
             </div>
 
-            <h2 style={{ fontSize: '1.3rem', fontWeight: 800 }}>Ranked Competitive Dominion</h2>
+            <div>
+              <h2 className="arcade-title" style={{ fontSize: '1.3rem', fontWeight: 800 }}>
+                Ranked Championship Queue
+              </h2>
+              <p style={{ fontSize: '0.83rem', color: 'var(--text-secondary)', marginTop: '3px' }}>
+                High-stakes 28-clue Dominion Control. Capture 5+ Sectors or outscore your rival under tournament parity.
+              </p>
+            </div>
 
             <div
               style={{
-                background: 'var(--surface-2)',
-                borderRadius: '12px',
-                padding: '0.85rem',
-                fontSize: '0.82rem',
-                display: 'flex',
-                flexDirection: 'column',
+                display: 'grid',
+                gridTemplateColumns: 'repeat(3, 1fr)',
                 gap: '0.45rem',
+                background: 'var(--surface-2)',
+                padding: '0.7rem',
+                borderRadius: '14px',
+                border: '1px solid var(--border-subtle)',
+                textAlign: 'center',
               }}
             >
-              <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                <ShieldCheck size={15} color="var(--accent-success)" /> How Ranked Differs From Casual:
+              <div>
+                <div className="arcade-title" style={{ fontWeight: 800, fontSize: '0.88rem', color: 'var(--crest-cyan)' }}>
+                  28 Clues
+                </div>
+                <div style={{ fontSize: '0.67rem', color: 'var(--text-secondary)' }}>Hard Logic</div>
               </div>
-              <ul style={{ paddingLeft: '1.15rem', color: 'var(--text-secondary)', lineHeight: 1.48 }}>
-                <li>
-                  <strong>Standardized Rules:</strong> Always <em>Dominion Control</em> on verified{' '}
-                  <strong>Hard-grade (28-clue)</strong> grids with a strict 6-minute match clock.
-                </li>
-                <li>
-                  <strong>Tournament Deck Parity:</strong> Equal card stats for all players; maximum{' '}
-                  <strong>1 Disruption card</strong> allowed per 3-card loadout.
-                </li>
-                <li>
-                  <strong>Escalating Anti-Guess Overheat:</strong> Mistakes cost <code>-60 pts</code>{' '}
-                  and escalate lockout (<code>3.5s → 5.0s → 6.5s</code>).
-                </li>
-                <li>
-                  <strong>Elo/MMR + Dominion Sweep Bonus:</strong> Dynamic K-factor (`K=36` placement,
-                  `K=24` standard) + `±3 MMR` bonus for capturing 6+ Sectors.
-                </li>
-              </ul>
+              <div>
+                <div className="arcade-title" style={{ fontWeight: 800, fontSize: '0.88rem', color: '#facc15' }}>
+                  Max 1 Hex
+                </div>
+                <div style={{ fontSize: '0.67rem', color: 'var(--text-secondary)' }}>Fair Deck Cap</div>
+              </div>
+              <div>
+                <div className="arcade-title" style={{ fontWeight: 800, fontSize: '0.88rem', color: 'var(--crest-crimson)' }}>
+                  Overheat
+                </div>
+                <div style={{ fontSize: '0.67rem', color: 'var(--text-secondary)' }}>Anti-Guessing</div>
+              </div>
             </div>
 
-            <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-              <strong>Your Validated Ranked Loadout:</strong>{' '}
-              {rankedDeck.map((c) => TACTICAL_CARDS[c].name).join(' • ')}
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem' }}>
+                <span style={{ fontSize: '0.74rem', fontWeight: 800, color: 'var(--text-secondary)', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                  <ShieldCheck size={13} color="var(--accent-success)" /> YOUR RANKED HAND
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenArmory}
+                  style={{ background: 'none', border: 'none', color: 'var(--accent-primary)', fontSize: '0.74rem', fontWeight: 800, cursor: 'pointer' }}
+                >
+                  Edit Deck →
+                </button>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.45rem' }}>
+                {rankedDeck.map((cid) => (
+                  <HoloBattleCard key={cid} cardId={cid} compact equipped onClick={onOpenArmory} />
+                ))}
+              </div>
             </div>
 
-            <button
-              type="button"
-              className="primary-btn"
+            <ArcadeButton
+              variant="gold"
+              size="lg"
+              shimmer
+              fullWidth
               disabled={queuingType !== null}
               onClick={() => startMatchmaking('ranked')}
             >
-              <Trophy size={16} /> Queue Ranked Ladder ({profile.mmr} MMR)
-            </button>
-          </div>
+              <Trophy size={18} /> Queue Ranked ({profile.mmr} MMR)
+            </ArcadeButton>
+          </SpotlightCard>
         )}
 
+        {/* TAB 3: PRIVATE FRIEND ROOMS */}
         {tab === 'private' && (
-          <div className="glass-panel" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          <SpotlightCard
+            accentColor="#34d399"
+            style={{ display: 'flex', flexDirection: 'column', gap: '0.95rem' }}
+          >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span className="badge">Custom Lobby & Direct Invites</span>
+              <span className="badge" style={{ borderColor: '#34d399', color: '#34d399' }}>
+                Instant 6-Char Room PIN
+              </span>
+              <ArcadeButton variant="neutral" size="sm" onClick={onOpenFriends}>
+                <Users size={14} /> Friends & Invites
+              </ArcadeButton>
+            </div>
+
+            <div>
+              <h2 className="arcade-title" style={{ fontSize: '1.3rem', fontWeight: 800 }}>
+                Create or Join Friend Room
+              </h2>
+              <p style={{ fontSize: '0.83rem', color: 'var(--text-secondary)', marginTop: '3px' }}>
+                Create a private arena room in 0ms and send the Room PIN or invite link to a friend.
+              </p>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem' }}>
               <button
                 type="button"
-                className="icon-btn"
-                style={{ fontSize: '0.76rem', padding: '0.3rem 0.65rem' }}
-                onClick={onOpenFriends}
+                onClick={() => setRulesMode('dominion')}
+                className={`tool-btn ${rulesMode === 'dominion' ? 'active' : ''}`}
+                style={{ padding: '0.6rem 0.4rem' }}
               >
-                <Users size={14} /> Challenge Online Friend
+                <span style={{ fontWeight: 800, fontSize: '0.8rem' }}>Dominion Shared</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setRulesMode('sprint')}
+                className={`tool-btn ${rulesMode === 'sprint' ? 'active' : ''}`}
+                style={{ padding: '0.6rem 0.4rem' }}
+              >
+                <span style={{ fontWeight: 800, fontSize: '0.8rem' }}>Sprint Race</span>
               </button>
             </div>
 
-            <h2 style={{ fontSize: '1.3rem', fontWeight: 800 }}>Private Room & Code Join</h2>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.65rem' }}>
-              <div>
-                <label style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
-                  Match Mode
-                </label>
-                <select
-                  value={rulesMode}
-                  onChange={(e) => setRulesMode(e.target.value as MultiplayerRulesMode)}
-                  style={{
-                    width: '100%',
-                    marginTop: '4px',
-                    padding: '0.52rem',
-                    borderRadius: '10px',
-                    background: 'var(--surface-2)',
-                    color: 'var(--text-primary)',
-                    border: '1px solid var(--border-subtle)',
-                  }}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '0.4rem' }}>
+              {(
+                [
+                  { id: 'easy', label: 'Easy' },
+                  { id: 'medium', label: 'Med' },
+                  { id: 'hard', label: 'Hard' },
+                  { id: 'very_hard', label: 'Expert' },
+                ] as const
+              ).map((d) => (
+                <button
+                  key={d.id}
+                  type="button"
+                  onClick={() => setDifficulty(d.id)}
+                  className={`tool-btn ${difficulty === d.id ? 'active' : ''}`}
+                  style={{ padding: '0.48rem 0.25rem' }}
                 >
-                  <option value="dominion">Dominion Control (Shared)</option>
-                  <option value="sprint">Parallel Sprint (Race)</option>
-                </select>
-              </div>
-              <div>
-                <label style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
-                  Difficulty
-                </label>
-                <select
-                  value={difficulty}
-                  onChange={(e) => setDifficulty(e.target.value as Difficulty)}
-                  style={{
-                    width: '100%',
-                    marginTop: '4px',
-                    padding: '0.52rem',
-                    borderRadius: '10px',
-                    background: 'var(--surface-2)',
-                    color: 'var(--text-primary)',
-                    border: '1px solid var(--border-subtle)',
-                  }}
-                >
-                  <option value="easy">Easy</option>
-                  <option value="medium">Medium</option>
-                  <option value="hard">Hard</option>
-                  <option value="very_hard">Very Hard</option>
-                </select>
-              </div>
+                  <span style={{ fontWeight: 800, fontSize: '0.76rem' }}>{d.label}</span>
+                </button>
+              ))}
             </div>
-
-            <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.84rem', cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={cardsEnabled}
-                onChange={(e) => setCardsEnabled(e.target.checked)}
-              />
-              <span>Enable Tactical Glyph Cards in Room</span>
-            </label>
 
             <button
               type="button"
-              className="primary-btn"
-              disabled={creatingRoom}
-              onClick={() => handleCreatePrivateRoom('private', false)}
+              onClick={() => setCardsEnabled((c) => !c)}
+              className="tool-btn"
+              style={{
+                flexDirection: 'row',
+                justifyContent: 'space-between',
+                padding: '0.6rem 0.85rem',
+                borderColor: cardsEnabled ? 'var(--accent-primary)' : 'var(--border-subtle)',
+              }}
             >
-              <KeyRound size={16} /> {creatingRoom ? 'Creating Room...' : 'Create Private Room Code'}
+              <span>Tactical Battle Cards</span>
+              <span style={{ color: cardsEnabled ? 'var(--accent-success)' : 'var(--text-muted)', fontWeight: 800 }}>
+                {cardsEnabled ? 'ENABLED' : 'PURE SUDOKU'}
+              </span>
             </button>
 
-            <hr style={{ border: 'none', borderTop: '1px solid var(--border-subtle)' }} />
+            <ArcadeButton
+              variant="emerald"
+              size="lg"
+              shimmer
+              fullWidth
+              onClick={() => handleInstantCreateRoom('private', false)}
+            >
+              <KeyRound size={17} /> Create Instant Room
+            </ArcadeButton>
 
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 const cleaned = joinCodeInput.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-                if (cleaned.length >= 4) onEnterRoom(cleaned);
+                if (cleaned.length >= 4) {
+                  onEnterRoom({ roomCode: cleaned });
+                }
               }}
               style={{ display: 'flex', gap: '0.5rem' }}
             >
               <input
                 type="text"
-                placeholder="Enter 6-char Room Code (e.g. K9X4P2)"
+                placeholder="ENTER ROOM CODE (E.G. K9X4P2)"
                 value={joinCodeInput}
                 onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
                 maxLength={10}
@@ -462,94 +581,109 @@ export const MultiplayerHub: React.FC<MultiplayerHubProps> = ({
                 style={{
                   flex: 1,
                   padding: '0.62rem 0.85rem',
-                  borderRadius: '10px',
+                  borderRadius: '12px',
                   background: 'var(--surface-2)',
-                  border: '1px solid var(--border-subtle)',
+                  border: '1.5px solid var(--border-subtle)',
                   color: 'var(--text-primary)',
-                  fontWeight: 700,
+                  fontWeight: 800,
+                  letterSpacing: '0.08em',
                 }}
               />
-              <button type="submit" className="secondary-btn">
-                Join Room
-              </button>
+              <ArcadeButton type="submit" variant="cyan" size="md">
+                Join
+              </ArcadeButton>
             </form>
-          </div>
+          </SpotlightCard>
         )}
 
-        {/* Right Card: Global Ranked Leaderboard & Recent Duels */}
-        <div className="glass-panel" style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+        {/* RIGHT COLUMN: TROPHY LEADERBOARD & LIVE BATTLE FEED */}
+        <SpotlightCard style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <h3 style={{ fontSize: '1.08rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-              <Trophy size={17} color="#facc15" /> Global Ranked Standings
+            <h3 className="arcade-title" style={{ fontSize: '1.08rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+              <Trophy size={17} color="#facc15" /> Champions Standings
             </h3>
-            <span style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>
-               Bronze &lt;1150 • Silver 1150+ • Gold 1350+ • Plat 1550+
-            </span>
+            <span className="badge">Season 1</span>
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', maxHeight: '260px', overflowY: 'auto' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.42rem', maxHeight: '275px', overflowY: 'auto' }}>
             {leaderboard.length === 0 ? (
               <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
-                Loading standings...
+                Loading arena standings...
               </div>
             ) : (
-              leaderboard.map((row, idx) => (
-                <div
-                  key={row.id}
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    padding: '0.5rem 0.7rem',
-                    borderRadius: '10px',
-                    background: row.id === profile.id ? 'var(--surface-3)' : 'var(--surface-2)',
-                    border:
-                      row.id === profile.id
-                        ? '1px solid var(--accent-primary)'
-                        : '1px solid transparent',
-                    fontSize: '0.84rem',
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                    <span className="tabular-nums" style={{ fontWeight: 800, width: '22px', color: 'var(--text-muted)' }}>
-                      #{idx + 1}
-                    </span>
-                    <span style={{ fontWeight: 700 }}>{row.handle}</span>
-                    <span className="badge" style={{ fontSize: '0.64rem' }}>
-                      {row.rank_tier}
+              leaderboard.map((row, idx) => {
+                const medalColor =
+                  idx === 0 ? '#facc15' : idx === 1 ? '#cbd5e1' : idx === 2 ? '#fb923c' : 'var(--text-muted)';
+                return (
+                  <div
+                    key={row.id}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      padding: '0.52rem 0.72rem',
+                      borderRadius: '12px',
+                      background: row.id === profile.id ? 'var(--surface-3)' : 'var(--surface-2)',
+                      border:
+                        row.id === profile.id
+                          ? '1.5px solid var(--accent-primary)'
+                          : '1px solid var(--border-subtle)',
+                      fontSize: '0.84rem',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+                      <span
+                        className="tabular-nums"
+                        style={{
+                          fontWeight: 800,
+                          width: '26px',
+                          color: medalColor,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '2px',
+                        }}
+                      >
+                        {idx < 3 ? <Medal size={14} color={medalColor} /> : `#${idx + 1}`}
+                      </span>
+                      <span style={{ fontWeight: 800 }}>{row.handle}</span>
+                      <span className="badge" style={{ fontSize: '0.62rem' }}>
+                        {row.rank_tier}
+                      </span>
+                    </div>
+                    <span className="tabular-nums" style={{ fontWeight: 800, color: 'var(--accent-secondary)' }}>
+                      {row.mmr}
                     </span>
                   </div>
-                  <span className="tabular-nums" style={{ fontWeight: 800, color: 'var(--accent-secondary)' }}>
-                    {row.mmr} MMR
-                  </span>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
 
           {recentMatches.length > 0 && (
             <>
-              <h4 style={{ fontSize: '0.86rem', fontWeight: 700, color: 'var(--text-secondary)', marginTop: '0.3rem' }}>
-                Recent Settled Duels
-              </h4>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+              <div className="arcade-title" style={{ fontSize: '0.82rem', fontWeight: 800, color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '0.35rem', marginTop: '0.2rem' }}>
+                <Flame size={13} color="var(--accent-danger)" /> Recent Arena Results
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.38rem' }}>
                 {recentMatches.slice(0, 4).map((m) => (
                   <div
                     key={m.id}
                     style={{
                       fontSize: '0.77rem',
-                      padding: '0.42rem 0.65rem',
-                      borderRadius: '8px',
+                      padding: '0.45rem 0.68rem',
+                      borderRadius: '10px',
                       background: 'var(--surface-2)',
+                      border: '1px solid var(--border-subtle)',
                       display: 'flex',
                       justifyContent: 'space-between',
+                      alignItems: 'center',
                     }}
                   >
-                    <span>
+                    <span className="tabular-nums">
                       <strong>{m.player_a_handle}</strong> ({m.player_a_score}) vs{' '}
                       <strong>{m.player_b_handle}</strong> ({m.player_b_score})
                     </span>
-                    <span className="badge" style={{ fontSize: '0.62rem' }}>
+                    <span className="badge" style={{ fontSize: '0.6rem' }}>
                       {m.queue_type}
                     </span>
                   </div>
@@ -557,7 +691,7 @@ export const MultiplayerHub: React.FC<MultiplayerHubProps> = ({
               </div>
             </>
           )}
-        </div>
+        </SpotlightCard>
       </div>
     </div>
   );

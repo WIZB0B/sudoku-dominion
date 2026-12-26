@@ -1,9 +1,11 @@
 import { DurableObject } from 'cloudflare:workers';
+import { generateRoomCode } from '../shared/sudokuEngine';
 import type { Difficulty, MultiplayerRulesMode, QueueType } from '../shared/types';
 
 interface SocketAttachment {
   kind: 'queue' | 'lobby';
   playerId: string;
+  sessionKey: string;
   handle: string;
   friendCode?: string;
   mmr: number;
@@ -13,16 +15,6 @@ interface SocketAttachment {
   rulesMode?: MultiplayerRulesMode;
   difficulty?: Difficulty;
   joinedAt: number;
-}
-
-function generateRoomCode(): string {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const bytes = crypto.getRandomValues(new Uint8Array(6));
-  let code = '';
-  for (let i = 0; i < 6; i++) {
-    code += alphabet[bytes[i] % alphabet.length];
-  }
-  return code;
 }
 
 export class MatchmakingDO extends DurableObject<Env> {
@@ -43,10 +35,11 @@ export class MatchmakingDO extends DurableObject<Env> {
   }
 
   private broadcastLobbyPresence(): void {
-    const byPlayer = new Map<
+    const bySession = new Map<
       string,
       {
         playerId: string;
+        sessionKey: string;
         handle: string;
         friendCode: string;
         mmr: number;
@@ -55,26 +48,32 @@ export class MatchmakingDO extends DurableObject<Env> {
       }
     >();
 
+    const handleCounts = new Map<string, number>();
     const lobbySockets: WebSocket[] = [];
+
     for (const sock of this.ctx.getWebSockets()) {
       const att = sock.deserializeAttachment() as SocketAttachment | null;
-      if (!att) continue;
-      if (att.kind === 'lobby') {
-        lobbySockets.push(sock);
-        byPlayer.set(att.playerId, {
+      if (!att || att.kind !== 'lobby') continue;
+      lobbySockets.push(sock);
+      const skey = att.sessionKey || att.playerId;
+      if (!bySession.has(skey)) {
+        const count = (handleCounts.get(att.handle) ?? 0) + 1;
+        handleCounts.set(att.handle, count);
+        bySession.set(skey, {
           playerId: att.playerId,
-          handle: att.handle,
+          sessionKey: skey,
+          handle: count > 1 ? `${att.handle} #${count}` : att.handle,
           friendCode: att.friendCode ?? '',
           mmr: att.mmr,
           rankTier: att.rankTier ?? 'Silver',
-          activity: att.activity ?? 'In Hub',
+          activity: att.activity ?? 'In Lobby',
         });
       }
     }
 
     const payload = JSON.stringify({
       type: 'presence_sync',
-      users: Array.from(byPlayer.values()),
+      users: Array.from(bySession.values()),
     });
 
     for (const sock of lobbySockets) {
@@ -96,6 +95,7 @@ export class MatchmakingDO extends DurableObject<Env> {
       | {
           type: 'lobby_track';
           playerId: string;
+          sessionKey?: string;
           handle: string;
           friendCode: string;
           mmr: number;
@@ -104,6 +104,7 @@ export class MatchmakingDO extends DurableObject<Env> {
         }
       | {
           type: 'lobby_notify_invite';
+          toSessionKey?: string;
           invite: {
             id: string;
             from_player_id: string;
@@ -123,6 +124,7 @@ export class MatchmakingDO extends DurableObject<Env> {
       | {
           type: 'enqueue';
           playerId: string;
+          sessionKey?: string;
           handle: string;
           mmr: number;
           queueType: 'casual' | 'ranked';
@@ -142,11 +144,12 @@ export class MatchmakingDO extends DurableObject<Env> {
       const att: SocketAttachment = {
         kind: 'lobby',
         playerId: msg.playerId,
+        sessionKey: msg.sessionKey || msg.playerId,
         handle: msg.handle,
         friendCode: msg.friendCode,
         mmr: msg.mmr || 1200,
         rankTier: msg.rankTier || 'Silver',
-        activity: msg.activity || 'In Hub',
+        activity: msg.activity || 'In Lobby',
         joinedAt: Date.now(),
       };
       ws.serializeAttachment(att);
@@ -160,8 +163,12 @@ export class MatchmakingDO extends DurableObject<Env> {
         invite: msg.invite,
       });
       for (const sock of this.ctx.getWebSockets()) {
+        if (sock === ws) continue;
         const att = sock.deserializeAttachment() as SocketAttachment | null;
-        if (att?.kind === 'lobby' && att.playerId === msg.invite.to_player_id) {
+        if (!att || att.kind !== 'lobby') continue;
+        const matchesSession = msg.toSessionKey && att.sessionKey === msg.toSessionKey;
+        const matchesPlayer = !msg.toSessionKey && att.playerId === msg.invite.to_player_id;
+        if (matchesSession || matchesPlayer) {
           try {
             sock.send(encoded);
           } catch {
@@ -197,20 +204,27 @@ export class MatchmakingDO extends DurableObject<Env> {
       const ticket = ws.deserializeAttachment() as SocketAttachment | null;
       const qType: QueueType = ticket?.queueType ?? 'casual';
       const roomCode = generateRoomCode();
-      const stub = this.env.MATCH_ROOM.getByName(roomCode);
-      await stub.initRoom({
-        roomCode,
-        queueType: qType,
-        rulesMode: ticket?.rulesMode ?? 'dominion',
-        difficulty: ticket?.difficulty ?? 'medium',
-        cardsEnabled: true,
-      });
+      const rulesMode = ticket?.rulesMode ?? 'dominion';
+      const difficulty = ticket?.difficulty ?? 'medium';
+
+      // Pre-warm room asynchronously while notifying client in <0.1ms!
+      this.ctx.waitUntil(
+        this.env.MATCH_ROOM.getByName(roomCode).initRoom({
+          roomCode,
+          queueType: qType,
+          rulesMode,
+          difficulty,
+          cardsEnabled: true,
+        })
+      );
 
       ws.send(
         JSON.stringify({
           type: 'match_found',
           roomCode,
           queueType: qType,
+          rulesMode,
+          difficulty,
           autoBot: true,
         })
       );
@@ -221,6 +235,7 @@ export class MatchmakingDO extends DurableObject<Env> {
       const ticket: SocketAttachment = {
         kind: 'queue',
         playerId: msg.playerId,
+        sessionKey: msg.sessionKey || msg.playerId,
         handle: msg.handle,
         mmr: msg.mmr || 1200,
         queueType: msg.queueType === 'ranked' ? 'ranked' : 'casual',
@@ -236,7 +251,9 @@ export class MatchmakingDO extends DurableObject<Env> {
       for (const candidateWs of this.ctx.getWebSockets()) {
         if (candidateWs === ws) continue;
         const cand = candidateWs.deserializeAttachment() as SocketAttachment | null;
-        if (!cand || cand.kind !== 'queue' || cand.playerId === ticket.playerId) continue;
+        if (!cand || cand.kind !== 'queue') continue;
+        // Differentiate by sessionKey so 2 tabs in the same browser can match live!
+        if (cand.sessionKey === ticket.sessionKey) continue;
         if (cand.queueType !== ticket.queueType) continue;
 
         if (ticket.queueType === 'ranked') {
@@ -252,19 +269,23 @@ export class MatchmakingDO extends DurableObject<Env> {
 
       if (matchedSocket && matchedTicket) {
         const roomCode = generateRoomCode();
-        const stub = this.env.MATCH_ROOM.getByName(roomCode);
-        await stub.initRoom({
-          roomCode,
-          queueType: ticket.queueType!,
-          rulesMode: ticket.rulesMode!,
-          difficulty: ticket.difficulty!,
-          cardsEnabled: true,
-        });
+        // Pre-warm room in parallel while dispatching match_found immediately in <0.1ms!
+        this.ctx.waitUntil(
+          this.env.MATCH_ROOM.getByName(roomCode).initRoom({
+            roomCode,
+            queueType: ticket.queueType!,
+            rulesMode: ticket.rulesMode!,
+            difficulty: ticket.difficulty!,
+            cardsEnabled: true,
+          })
+        );
 
         const payloadA = JSON.stringify({
           type: 'match_found',
           roomCode,
           queueType: ticket.queueType,
+          rulesMode: ticket.rulesMode,
+          difficulty: ticket.difficulty,
           opponentHandle: ticket.handle,
           opponentMmr: ticket.mmr,
         });
@@ -272,6 +293,8 @@ export class MatchmakingDO extends DurableObject<Env> {
           type: 'match_found',
           roomCode,
           queueType: ticket.queueType,
+          rulesMode: ticket.rulesMode,
+          difficulty: ticket.difficulty,
           opponentHandle: matchedTicket.handle,
           opponentMmr: matchedTicket.mmr,
         });

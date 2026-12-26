@@ -32,6 +32,7 @@ import { soundEngine } from '../audio/soundEngine';
 import { SudokuBoard } from './SudokuBoard';
 import { NumberPad } from './NumberPad';
 import { TacticalDeckBar } from './TacticalDeckBar';
+import { ArcadeButton, type CombatPopupItem } from './ui/ArcadePrimitives';
 
 export interface SoloGameConfig {
   mode: 'classic' | 'campaign';
@@ -123,8 +124,17 @@ export const SoloGameView: React.FC<SoloGameViewProps> = ({
   );
 
   const [outcome, setOutcome] = useState<'playing' | 'won' | 'lost'>('playing');
+  const [combatPopups, setCombatPopups] = useState<CombatPopupItem[]>([]);
   const [nowTs, setNowTs] = useState<number>(Date.now());
   const reportedWinRef = useRef<boolean>(false);
+
+  const pushPopup = useCallback((text: string, tone: CombatPopupItem['tone']) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setCombatPopups((prev) => [...prev.slice(-3), { id, text, tone }]);
+    window.setTimeout(() => {
+      setCombatPopups((prev) => prev.filter((p) => p.id !== id));
+    }, 900);
+  }, []);
 
   // Reset all state when config changes (e.g. clicking Next Level)
   useEffect(() => {
@@ -468,10 +478,19 @@ export const SoloGameView: React.FC<SoloGameViewProps> = ({
           setBossStunSec(8);
           setBossNextCastIn(boss.abilityIntervalSec);
           soundEngine.playSectorCapture(true);
+          pushPopup(`RITUAL STUN! -${dmg} HP`, 'gold');
           setStatusFeed(`RITUAL INTERRUPTED! ${boss.name} stunned for 8s (${dmg} CRIT DMG)!`);
+        } else {
+          pushPopup(`-${dmg} BOSS HP`, isNexus ? 'gold' : 'cyan');
         }
         nextBossHp = Math.max(0, bossHp - dmg);
         setBossHp(nextBossHp);
+      } else if (anyHouse) {
+        pushPopup(`HOUSE CLEAR +${pts}!`, 'emerald');
+      } else if (isNexus) {
+        pushPopup(`+${pts} NEXUS!`, 'gold');
+      } else if (nextCombo > 1) {
+        pushPopup(`+${pts} (${nextCombo}× COMBO)`, 'cyan');
       }
 
       evaluateWin(nextBoard, nextBossHp, nextScore);
@@ -496,6 +515,7 @@ export const SoloGameView: React.FC<SoloGameViewProps> = ({
       bossHp,
       bossStunSec,
       ritualCell,
+      pushPopup,
       evaluateWin,
     ]
   );
@@ -815,6 +835,7 @@ export const SoloGameView: React.FC<SoloGameViewProps> = ({
             setSelectedCell(idx);
             soundEngine.playSelect();
           }}
+          combatPopups={combatPopups}
           nexusCells={puzzle.nexusCells}
           relicCells={puzzle.relicCells}
           frostCells={frostCells}
@@ -868,12 +889,12 @@ export const SoloGameView: React.FC<SoloGameViewProps> = ({
       {outcome !== 'playing' && (
         <div className="modal-backdrop">
           <div className="modal-card" style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-            <h2 style={{ fontSize: '1.7rem', fontWeight: 800 }}>
+            <h2 className="arcade-title" style={{ fontSize: '1.8rem', fontWeight: 800 }}>
               {outcome === 'won'
                 ? boss
                   ? `${boss.name} Defeated!`
-                  : 'Dominion Trial Cleared!'
-                : 'Trial Failed'}
+                  : 'Stage Cleared!'
+                : 'Stage Failed'}
             </h2>
 
             {outcome === 'won' && lvl && (
@@ -885,7 +906,7 @@ export const SoloGameView: React.FC<SoloGameViewProps> = ({
                   return (
                     <Star
                       key={s}
-                      size={30}
+                      size={32}
                       fill={s <= earned ? '#facc15' : 'transparent'}
                       color={s <= earned ? '#facc15' : 'var(--text-muted)'}
                     />
@@ -894,21 +915,21 @@ export const SoloGameView: React.FC<SoloGameViewProps> = ({
               </div>
             )}
 
-            <p style={{ color: 'var(--text-secondary)', fontSize: '0.95rem' }}>
+            <p style={{ color: 'var(--text-secondary)', fontSize: '0.92rem' }}>
               {outcome === 'won'
-                ? `Resolved in ${formatTime(elapsedSec)} with ${score} Dominion points and ${mistakes} mistakes.`
+                ? `Cleared in ${formatTime(elapsedSec)} with ${score} pts (${mistakes} mistakes).`
                 : mistakes >= maxMistakes
                 ? 'Your shield integrity reached zero.'
                 : 'The stage clock expired before the objective was completed.'}
             </p>
 
             <div style={{ display: 'flex', gap: '0.65rem', justifyContent: 'center', flexWrap: 'wrap' }}>
-              <button type="button" className="secondary-btn" onClick={onBack}>
-                Return to Menu
-              </button>
-              <button
-                type="button"
-                className="secondary-btn"
+              <ArcadeButton variant="neutral" size="md" onClick={onBack}>
+                World Map
+              </ArcadeButton>
+              <ArcadeButton
+                variant="cyan"
+                size="md"
                 onClick={() => {
                   setBoard([...puzzle.givens]);
                   setNotes({});
@@ -925,15 +946,16 @@ export const SoloGameView: React.FC<SoloGameViewProps> = ({
                 }}
               >
                 <RotateCcw size={15} /> Replay
-              </button>
+              </ArcadeButton>
               {outcome === 'won' && lvl && lvl.levelNumber < 100 && onNextCampaignLevel && (
-                <button
-                  type="button"
-                  className="primary-btn"
+                <ArcadeButton
+                  variant="gold"
+                  size="md"
+                  shimmer
                   onClick={() => onNextCampaignLevel(lvl.levelNumber + 1)}
                 >
                   Level {lvl.levelNumber + 1} <ArrowRight size={16} />
-                </button>
+                </ArcadeButton>
               )}
             </div>
           </div>

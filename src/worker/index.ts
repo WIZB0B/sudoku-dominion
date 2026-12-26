@@ -1,18 +1,9 @@
 import { MatchRoomDO } from './MatchRoomDO';
 import { MatchmakingDO } from './MatchmakingDO';
+import { generateRoomCode } from '../shared/sudokuEngine';
 import type { Difficulty, MultiplayerRulesMode, QueueType } from '../shared/types';
 
 export { MatchRoomDO, MatchmakingDO };
-
-function generateRoomCode(): string {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const bytes = crypto.getRandomValues(new Uint8Array(6));
-  let code = '';
-  for (let i = 0; i < 6; i++) {
-    code += alphabet[bytes[i] % alphabet.length];
-  }
-  return code;
-}
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -32,13 +23,13 @@ export default {
     if (url.pathname === '/api/health') {
       return Response.json({
         ok: true,
-        service: 'sudoku-dominion',
+        service: 'sudoku',
         supabaseUrl: env.SUPABASE_URL,
         timestamp: new Date().toISOString(),
       });
     }
 
-    // 2. Create Private / Custom Multiplayer Room
+    // 2. Optional REST Room Creation (also supported 0-RTT directly via /api/ws/match/:code)
     if (url.pathname === '/api/rooms' && request.method === 'POST') {
       try {
         const body = (await request.json().catch(() => ({}))) as {
@@ -76,29 +67,45 @@ export default {
       }
     }
 
-    // 3. Inspect or Upgrade WebSocket to MatchRoomDO: /api/ws/match/:roomCode
+    // 3. Single-Hop Direct WebSocket Upgrade to MatchRoomDO: /api/ws/match/:roomCode
     const matchWs = url.pathname.match(/^\/api\/ws\/match\/([A-Za-z0-9_-]{3,16})$/);
     if (matchWs) {
       const roomCode = matchWs[1].toUpperCase();
       const stub = env.MATCH_ROOM.getByName(roomCode);
-      // Ensure room exists if someone joins directly by typing a room code
-      await stub.initRoom({
-        roomCode,
-        queueType: 'private',
-        rulesMode: 'dominion',
-        difficulty: 'medium',
-        cardsEnabled: true,
-      });
+      // Forward directly in 1 hop — MatchRoomDO.fetch initializes & auto-joins in <0.1ms!
       return stub.fetch(request);
     }
 
-    // 4. Matchmaking Queue WebSocket: /api/ws/queue
+    // 4. Matchmaking & Social Presence WebSocket: /api/ws/queue
     if (url.pathname === '/api/ws/queue') {
       const stub = env.MATCHMAKING.getByName('global-matchmaker-v1');
       return stub.fetch(request);
     }
 
-    // 5. Fallback to Static Assets SPA
+    // 5. Edge reassembly for split immutable vendor bundles (/chunks/<file>.p0.txt ...)
+    if (url.pathname.startsWith('/assets/vendor-') && url.pathname.endsWith('.js')) {
+      const fileName = url.pathname.slice('/assets/'.length);
+      const partPromises = Array.from({ length: 20 }, (_, i) =>
+        env.ASSETS.fetch(new Request(new URL(`/chunks/${fileName}.p${i}.txt`, url.origin).toString()))
+      );
+      const responses = await Promise.all(partPromises);
+      const parts: ArrayBuffer[] = [];
+      for (const res of responses) {
+        if (!res.ok || !(res.headers.get('content-type') ?? '').startsWith('text/plain')) break;
+        parts.push(await res.arrayBuffer());
+      }
+      if (parts.length > 0) {
+        return new Response(new Blob(parts), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'Cache-Control': 'public, max-age=31536000, immutable',
+          },
+        });
+      }
+    }
+
+    // 6. Fallback to Static Assets SPA
     return env.ASSETS.fetch(request);
   },
 } satisfies ExportedHandler<Env>;

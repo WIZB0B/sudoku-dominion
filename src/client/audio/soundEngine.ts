@@ -1,13 +1,36 @@
 import type { SkinId } from '../../shared/types';
-import { BOARD_SKINS } from '../../shared/skins';
 
-// C-major pentatonic ladder for non-fatiguing, uplifting combo pitch scaling
-const PENTATONIC_HZ = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66, 1318.51];
+const PENTATONIC_HZ = [261.63, 293.66, 329.63, 392.0, 440.0, 523.25, 587.33, 659.25, 783.99, 880.0];
 
+type SfxCueId =
+  | 'select'
+  | 'note'
+  | 'place'
+  | 'nexus'
+  | 'mistake'
+  | 'frost_shatter'
+  | 'sector_capture'
+  | 'card_cast'
+  | 'boss_alert'
+  | 'victory';
+
+interface SfxManifest {
+  provider: string;
+  cues: Partial<Record<SfxCueId, string>>;
+}
+
+/**
+ * Hybrid ElevenLabs Sample + Multi-Layered Arcade Foley Audio Engine.
+ * - Preloads decoded ElevenLabs MP3 AudioBuffers from /sfx/manifest.json whenever deployed.
+ * - Provides zero-latency pitch-shifted sample playback + tactile multi-layer foley fallback.
+ */
 class SoundEngine {
   private ctx: AudioContext | null = null;
+  private noiseBuf: AudioBuffer | null = null;
+  private sampleBuffers = new Map<SfxCueId, AudioBuffer>();
+  private manifestChecked = false;
   private muted = false;
-  private skin: SkinId = 'obsidian';
+  private currentSkin: SkinId = 'obsidian';
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -16,7 +39,7 @@ class SoundEngine {
   }
 
   setSkin(skin: SkinId): void {
-    this.skin = skin;
+    this.currentSkin = skin;
   }
 
   isMuted(): boolean {
@@ -29,7 +52,7 @@ class SoundEngine {
       localStorage.setItem('sd_muted', this.muted ? '1' : '0');
     }
     if (!this.muted) {
-      this.playNoteTick();
+      this.playSelect();
     }
     return this.muted;
   }
@@ -38,232 +61,226 @@ class SoundEngine {
     if (this.muted || typeof window === 'undefined') return null;
     if (!this.ctx) {
       const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return null;
       this.ctx = new AudioCtx();
     }
     if (this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
+    if (!this.manifestChecked) {
+      this.manifestChecked = true;
+      void this.preloadElevenLabsSamples();
+    }
     return this.ctx;
   }
 
-  private getWaveform(): OscillatorType {
-    const timbre = BOARD_SKINS[this.skin]?.audioTimbre ?? 'cyber';
-    switch (timbre) {
-      case 'cyber':
-        return 'triangle';
-      case 'sanctum':
-        return 'sine';
+  private async preloadElevenLabsSamples(): Promise<void> {
+    try {
+      const res = await fetch('/sfx/manifest.json');
+      if (!res.ok) return;
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!contentType.includes('application/json')) return;
+      const manifest = (await res.json()) as SfxManifest;
+      if (!manifest?.cues || !this.ctx) return;
+
+      await Promise.all(
+        (Object.entries(manifest.cues) as [SfxCueId, string][]).map(async ([cueId, url]) => {
+          try {
+            const clipRes = await fetch(url);
+            if (!clipRes.ok || !this.ctx) return;
+            const arr = await clipRes.arrayBuffer();
+            const decoded = await this.ctx.decodeAudioData(arr);
+            this.sampleBuffers.set(cueId, decoded);
+          } catch {
+            // Keep procedural foley fallback for this cue
+          }
+        })
+      );
+    } catch {
+      // Manifest not generated yet; procedural arcade foley active
+    }
+  }
+
+  private playSample(cue: SfxCueId, volume = 0.7, playbackRate = 1): boolean {
+    const ctx = this.ensureCtx();
+    const buf = this.sampleBuffers.get(cue);
+    if (!ctx || !buf) return false;
+
+    const src = ctx.createBufferSource();
+    const gain = ctx.createGain();
+    src.buffer = buf;
+    src.playbackRate.value = playbackRate;
+    gain.gain.value = volume;
+    src.connect(gain);
+    gain.connect(ctx.destination);
+    src.start(0);
+    return true;
+  }
+
+  private getNoiseBuffer(ctx: AudioContext): AudioBuffer {
+    if (this.noiseBuf) return this.noiseBuf;
+    const len = Math.floor(ctx.sampleRate * 0.25);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.04));
+    }
+    this.noiseBuf = buf;
+    return buf;
+  }
+
+  private triggerFoleyClick(freq = 1800, gainAmt = 0.06, q = 3.5): void {
+    const ctx = this.ensureCtx();
+    if (!ctx) return;
+    const src = ctx.createBufferSource();
+    src.buffer = this.getNoiseBuffer(ctx);
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = freq;
+    filter.Q.value = q;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(gainAmt, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0008, ctx.currentTime + 0.045);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    src.start();
+  }
+
+  private getWaveType(): OscillatorType {
+    switch (this.currentSkin) {
       case 'glacial':
-        return 'sine';
-      case 'kyoto':
-        return 'triangle';
       case 'astral':
         return 'sine';
+      case 'obsidian':
+        return 'triangle';
+      case 'kyoto':
+      case 'sanctum':
+      default:
+        return 'triangle';
+    }
+  }
+
+  private triggerTone(
+    freq: number,
+    durationSec: number,
+    opts?: { type?: OscillatorType; gain?: number; delaySec?: number; slideToFreq?: number; detuneCents?: number }
+  ): void {
+    const ctx = this.ensureCtx();
+    if (!ctx) return;
+
+    const start = ctx.currentTime + (opts?.delaySec ?? 0);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+
+    osc.type = opts?.type ?? this.getWaveType();
+    osc.frequency.setValueAtTime(freq, start);
+    if (opts?.detuneCents) {
+      osc.detune.setValueAtTime(opts.detuneCents, start);
+    }
+    if (opts?.slideToFreq) {
+      osc.frequency.exponentialRampToValueAtTime(opts.slideToFreq, start + durationSec);
+    }
+
+    const peak = opts?.gain ?? 0.11;
+    gain.gain.setValueAtTime(0.0001, start);
+    gain.gain.linearRampToValueAtTime(peak, start + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.0008, start + durationSec);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(start);
+    osc.stop(start + durationSec + 0.02);
+  }
+
+  playSelect(): void {
+    if (this.playSample('select', 0.45)) return;
+    this.triggerFoleyClick(2200, 0.045, 4);
+    this.triggerTone(540, 0.045, { gain: 0.04, slideToFreq: 680 });
+  }
+
+  playNoteTick(): void {
+    if (this.playSample('note', 0.42)) return;
+    this.triggerFoleyClick(3200, 0.035, 5);
+    this.triggerTone(880, 0.035, { gain: 0.028 });
+  }
+
+  playCountdownTick(isGo = false): void {
+    if (isGo) {
+      this.triggerFoleyClick(1600, 0.08, 2);
+      this.triggerTone(523.25, 0.22, { gain: 0.12 });
+      this.triggerTone(783.99, 0.28, { gain: 0.12, delaySec: 0.03 });
+      this.triggerTone(1046.5, 0.35, { gain: 0.13, delaySec: 0.06 });
+    } else {
+      this.triggerFoleyClick(1400, 0.05, 3);
+      this.triggerTone(440, 0.12, { gain: 0.08 });
     }
   }
 
   playPlace(combo = 1, isNexus = false): void {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const freq = PENTATONIC_HZ[Math.min(Math.max(0, combo - 1), PENTATONIC_HZ.length - 1)];
+    const rate = 1 + Math.min(combo - 1, 8) * 0.045;
+    if (isNexus && this.playSample('nexus', 0.72, rate)) return;
+    if (!isNexus && this.playSample('place', 0.65, rate)) return;
 
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = this.getWaveform();
-    osc.frequency.setValueAtTime(freq, now);
+    const idx = Math.min(PENTATONIC_HZ.length - 1, Math.max(0, combo - 1));
+    const root = PENTATONIC_HZ[idx];
+    this.triggerFoleyClick(1750, 0.075, 2.8);
+    this.triggerTone(root, 0.16, { gain: 0.12 });
+    this.triggerTone(root * 1.5, 0.14, { gain: 0.06, delaySec: 0.015, detuneCents: 5 });
     if (isNexus) {
-      osc.frequency.exponentialRampToValueAtTime(freq * 1.5, now + 0.11);
+      this.triggerTone(root * 2, 0.26, { gain: 0.1, delaySec: 0.045, type: 'sine' });
+      this.triggerTone(root * 2.5, 0.28, { gain: 0.075, delaySec: 0.085, type: 'sine' });
     }
-
-    gain.gain.setValueAtTime(0.001, now);
-    gain.gain.exponentialRampToValueAtTime(0.16, now + 0.012);
-    gain.gain.exponentialRampToValueAtTime(0.0008, now + (isNexus ? 0.34 : 0.2));
-
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.36);
-
-    // Subtle upper harmonic shimmer for Glacial / Astral / Nexus
-    if (isNexus || this.skin === 'glacial' || this.skin === 'astral') {
-      const over = ctx.createOscillator();
-      const overGain = ctx.createGain();
-      over.type = 'sine';
-      over.frequency.setValueAtTime(freq * 2, now);
-      overGain.gain.setValueAtTime(0.001, now);
-      overGain.gain.exponentialRampToValueAtTime(0.055, now + 0.015);
-      overGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.28);
-      over.connect(overGain);
-      overGain.connect(ctx.destination);
-      over.start(now);
-      over.stop(now + 0.3);
-    }
-  }
-
-  playNoteTick(): void {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(this.skin === 'kyoto' ? 740 : 980, now);
-    gain.gain.setValueAtTime(0.05, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.035);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.04);
-  }
-
-  playSelect(): void {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(420, now);
-    gain.gain.setValueAtTime(0.025, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.025);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.03);
   }
 
   playMistake(): void {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    for (const freq of [130, 121]) {
-      const osc = ctx.createOscillator();
-      const filter = ctx.createBiquadFilter();
-      const gain = ctx.createGain();
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(freq, now);
-      osc.frequency.linearRampToValueAtTime(freq * 0.78, now + 0.22);
-
-      filter.type = 'lowpass';
-      filter.frequency.setValueAtTime(340, now);
-
-      gain.gain.setValueAtTime(0.11, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
-
-      osc.connect(filter);
-      filter.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now);
-      osc.stop(now + 0.26);
-    }
+    if (this.playSample('mistake', 0.68)) return;
+    this.triggerFoleyClick(420, 0.09, 1.5);
+    this.triggerTone(170, 0.2, { type: 'sawtooth', gain: 0.085, slideToFreq: 108 });
+    this.triggerTone(128, 0.24, { type: 'triangle', gain: 0.08, delaySec: 0.05, slideToFreq: 86 });
   }
 
   playFrostShatter(): void {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    // High crystalline bell triad
-    [1318.5, 1760, 2093].forEach((freq, idx) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, now + idx * 0.025);
-      gain.gain.setValueAtTime(0.08, now + idx * 0.025);
-      gain.gain.exponentialRampToValueAtTime(0.0008, now + idx * 0.025 + 0.22);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + idx * 0.025);
-      osc.stop(now + idx * 0.025 + 0.24);
-    });
+    if (this.playSample('frost_shatter', 0.7)) return;
+    this.triggerFoleyClick(3800, 0.11, 2.2);
+    this.triggerTone(1174.66, 0.09, { type: 'sine', gain: 0.08, slideToFreq: 1760 });
+    this.triggerTone(1567.98, 0.13, { type: 'sine', gain: 0.07, delaySec: 0.035, slideToFreq: 2093 });
   }
 
   playSectorCapture(isTriad = false): void {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const notes = isTriad
-      ? [523.25, 659.25, 783.99, 987.77, 1174.66, 1567.98]
-      : [523.25, 659.25, 783.99, 987.77];
-    notes.forEach((freq, idx) => {
-      const start = now + idx * 0.055;
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = this.getWaveform();
-      osc.frequency.setValueAtTime(freq, start);
-      gain.gain.setValueAtTime(0.001, start);
-      gain.gain.exponentialRampToValueAtTime(0.13, start + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.0008, start + 0.36);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(start);
-      osc.stop(start + 0.38);
+    if (this.playSample('sector_capture', isTriad ? 0.85 : 0.72, isTriad ? 1.08 : 1)) return;
+    const notes = isTriad ? [392.0, 493.88, 587.33, 783.99, 987.77] : [392.0, 523.25, 659.25, 783.99];
+    this.triggerFoleyClick(1500, 0.08, 2);
+    notes.forEach((hz, i) => {
+      this.triggerTone(hz, 0.28, { delaySec: i * 0.048, gain: 0.11 });
     });
   }
 
-  playCardCast(offensive = false): void {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = offensive ? 'sawtooth' : 'triangle';
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(offensive ? 900 : 450, now);
-    filter.frequency.exponentialRampToValueAtTime(offensive ? 320 : 1400, now + 0.28);
-
-    osc.frequency.setValueAtTime(offensive ? 440 : 330, now);
-    osc.frequency.exponentialRampToValueAtTime(offensive ? 220 : 660, now + 0.28);
-
-    gain.gain.setValueAtTime(0.14, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
-
-    osc.connect(filter);
-    filter.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.32);
+  playCardCast(isDisruption = false): void {
+    if (this.playSample('card_cast', 0.74, isDisruption ? 0.9 : 1.04)) return;
+    this.triggerFoleyClick(2400, 0.07, 2.4);
+    if (isDisruption) {
+      this.triggerTone(340, 0.22, { type: 'sawtooth', gain: 0.075, slideToFreq: 185 });
+      this.triggerTone(255, 0.24, { type: 'triangle', gain: 0.085, delaySec: 0.055 });
+    } else {
+      this.triggerTone(330, 0.22, { gain: 0.095, slideToFreq: 660 });
+      this.triggerTone(660, 0.24, { gain: 0.095, delaySec: 0.06, slideToFreq: 990 });
+    }
   }
 
   playBossAlert(): void {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(92, now);
-    osc.frequency.exponentialRampToValueAtTime(52, now + 0.38);
-    gain.gain.setValueAtTime(0.2, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.42);
+    if (this.playSample('boss_alert', 0.78)) return;
+    this.triggerFoleyClick(320, 0.11, 1.4);
+    this.triggerTone(130.81, 0.26, { type: 'sawtooth', gain: 0.085 });
+    this.triggerTone(123.47, 0.3, { type: 'sawtooth', gain: 0.085, delaySec: 0.13 });
   }
 
   playVictory(): void {
-    const ctx = this.ensureCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const chord = [523.25, 659.25, 783.99, 1046.5, 1318.51];
-    chord.forEach((freq, i) => {
-      const t = now + i * 0.075;
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, t);
-      gain.gain.setValueAtTime(0.001, t);
-      gain.gain.exponentialRampToValueAtTime(0.15, t + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.0008, t + 0.65);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(t);
-      osc.stop(t + 0.7);
+    if (this.playSample('victory', 0.85)) return;
+    const fanfare = [261.63, 329.63, 392.0, 523.25, 659.25, 783.99, 1046.5];
+    fanfare.forEach((hz, idx) => {
+      this.triggerTone(hz, 0.38, { delaySec: idx * 0.062, gain: 0.12 });
     });
   }
 }

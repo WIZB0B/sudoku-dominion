@@ -101,6 +101,7 @@ export interface ActiveCardEffect {
 export interface PlayerMatchState {
   slot: 'A' | 'B';
   playerId: string;
+  sessionKey?: string;
   handle: string;
   crest: CrestColor;
   mmr: number;
@@ -123,6 +124,7 @@ export interface PlayerMatchState {
 
 export interface PublicRoomSnapshot {
   roomCode: string;
+  roundNumber?: number;
   queueType: QueueType;
   rulesMode: MultiplayerRulesMode;
   difficulty: Difficulty;
@@ -162,6 +164,7 @@ export type ClientToRoomMessage =
   | {
       type: 'join';
       playerId: string;
+      sessionKey?: string;
       handle: string;
       crest: CrestColor;
       mmr: number;
@@ -170,18 +173,21 @@ export type ClientToRoomMessage =
     }
   | { type: 'add_bot' }
   | { type: 'focus_sector'; sector: number | null }
-  | { type: 'place_digit'; cellIndex: number; digit: number }
+  | { type: 'place_digit'; cellIndex: number; digit: number; seq?: number }
   | { type: 'cast_card'; cardId: CardId; targetSector?: number }
   | { type: 'emote'; text: string }
+  | { type: 'forfeit' }
   | { type: 'rematch' };
 
 export type RoomToClientMessage =
   | { type: 'snapshot'; snapshot: PublicRoomSnapshot; assignedSlot: 'A' | 'B' | 'spectator' }
+  | { type: 'focus_update'; slot: 'A' | 'B'; sector: number | null }
   | {
       type: 'move_result';
       slot: 'A' | 'B';
       cellIndex: number;
       digit?: number;
+      seq?: number;
       correct: boolean;
       pointsDelta: number;
       sectorCaptured?: number;

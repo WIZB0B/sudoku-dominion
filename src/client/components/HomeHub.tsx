@@ -1,45 +1,68 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
-  Check,
+  Bot,
+  Calendar,
   Compass,
   Crown,
   Flame,
-  Grid,
-  Shield,
-  Sparkles,
+  KeyRound,
+  Layers,
+  Play,
+  Send,
+  Star,
   Swords,
   Trophy,
   Zap,
 } from 'lucide-react';
-import { ALL_CARDS, TACTICAL_CARDS } from '../../shared/cards';
-import { SKIN_LIST } from '../../shared/skins';
 import { CAMPAIGN_BOSSES, getCampaignLevel } from '../../shared/campaignData';
-import type { CardId, Difficulty, SkinId } from '../../shared/types';
-import type { CampaignLevelRecord, PlayerProfile } from '../services/supabaseClient';
+import { SKIN_LIST } from '../../shared/skins';
+import type { Difficulty, SkinId } from '../../shared/types';
+import type {
+  CampaignLevelRecord,
+  OnlinePresenceUser,
+  PlayerProfile,
+} from '../services/supabaseClient';
+import { getTabSessionKey } from '../services/supabaseClient';
+import {
+  ArcadeButton,
+  HoloBattleCard,
+  SpotlightCard,
+} from './ui/ArcadePrimitives';
 
 export interface HomeHubProps {
   profile: PlayerProfile;
   campaignMap: Record<number, CampaignLevelRecord>;
+  onlineUsers: OnlinePresenceUser[];
   skin: SkinId;
   onChangeSkin: (skin: SkinId) => void;
-  onUpdateDeck: (nextDeck: CardId[]) => void;
-  onStartClassic: (diff: Difficulty) => void;
+  onStartClassic: (difficulty: Difficulty, customSeed?: string, customLabel?: string) => void;
   onOpenCampaign: () => void;
-  onPlayCampaignLevel: (levelNumber: number) => void;
-  onOpenMultiplayer: (defaultTab?: 'casual' | 'ranked' | 'private') => void;
+  onPlayCampaignLevel: (levelNum: number) => void;
+  onOpenMultiplayer: (tab?: 'casual' | 'ranked' | 'private') => void;
+  onInstantCreateRoom: (autoBot?: boolean) => void;
+  onInstantJoinCode: (code: string) => void;
+  onInstantChallenge: (user: OnlinePresenceUser) => void;
+  onOpenArmory: () => void;
 }
 
 export const HomeHub: React.FC<HomeHubProps> = ({
   profile,
   campaignMap,
+  onlineUsers,
   skin,
   onChangeSkin,
-  onUpdateDeck,
   onStartClassic,
   onOpenCampaign,
   onPlayCampaignLevel,
   onOpenMultiplayer,
+  onInstantCreateRoom,
+  onInstantJoinCode,
+  onInstantChallenge,
+  onOpenArmory,
 }) => {
+  const [quickCode, setQuickCode] = useState('');
+  const mySessionKey = getTabSessionKey();
+
   const totalStars = Object.values(campaignMap).reduce((acc, r) => acc + (r.stars || 0), 0);
   const nextLevelNum = Math.min(
     100,
@@ -51,423 +74,374 @@ export const HomeHub: React.FC<HomeHubProps> = ({
     )
   );
   const nextLevel = getCampaignLevel(nextLevelNum);
-  const upcomingBossLevel = Math.min(100, Math.ceil(nextLevelNum / 10) * 10);
-  const upcomingBoss = Object.values(CAMPAIGN_BOSSES).find(
-    (b) => b.levelNumber === upcomingBossLevel
-  );
+  const nextBossNum = Math.min(100, Math.ceil(nextLevelNum / 10) * 10);
+  const nextBoss = Object.values(CAMPAIGN_BOSSES).find((b) => b.levelNumber === nextBossNum);
 
-  const toggleCardInDeck = (cardId: CardId) => {
-    const current = [...profile.equipped_cards];
-    if (current.includes(cardId)) return; // Replace oldest slot instead of leaving <3 cards
-    const next: CardId[] = [current[1], current[2], cardId];
-    onUpdateDeck(next);
-  };
+  const liveChallengers = onlineUsers.filter((u) => u.sessionKey !== mySessionKey);
+  const todayIso = new Date().toISOString().slice(0, 10);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-      {/* Hero Banner */}
-      <section
-        className="glass-panel"
-        style={{
-          padding: '1.75rem',
-          background:
-            'linear-gradient(135deg, var(--surface-1) 0%, color-mix(in srgb, var(--surface-2) 82%, var(--accent-primary) 18%) 100%)',
-          borderColor: 'var(--border-strong)',
-        }}
-      >
-        <div
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.2rem' }}>
+      {/* Live Contenders Instant Challenge Bar (appears immediately whenever another player/tab is online!) */}
+      {liveChallengers.length > 0 && (
+        <SpotlightCard
+          accentColor="#22c55e"
           style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))',
-            gap: '1.5rem',
+            padding: '0.85rem 1.15rem',
+            borderColor: 'rgba(34, 197, 94, 0.55)',
+            display: 'flex',
             alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '0.75rem',
           }}
         >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-              <span className="badge">
-                <Crown size={12} color="var(--accent-secondary)" /> {profile.rank_tier} League •{' '}
-                {profile.mmr} MMR
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+            <span className="online-pulse-dot" />
+            <span className="arcade-title" style={{ fontWeight: 800, fontSize: '0.92rem' }}>
+              Live Contenders Ready ({liveChallengers.length})
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            {liveChallengers.slice(0, 4).map((u) => (
+              <ArcadeButton
+                key={u.sessionKey}
+                variant="emerald"
+                size="sm"
+                onClick={() => onInstantChallenge(u)}
+              >
+                <Send size={13} /> Challenge {u.handle}
+              </ArcadeButton>
+            ))}
+          </div>
+        </SpotlightCard>
+      )}
+
+      {/* Main 2-Column Game Stage Portal */}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(330px, 1fr))',
+          gap: '1.15rem',
+          alignItems: 'stretch',
+        }}
+      >
+        {/* LEFT HERO PORTAL: LIVE PVP ARENA */}
+        <SpotlightCard
+          accentColor="var(--crest-cyan)"
+          style={{
+            borderColor: 'var(--border-strong)',
+            background:
+              'linear-gradient(145deg, var(--surface-1) 0%, color-mix(in srgb, var(--surface-2) 78%, var(--crest-cyan) 22%) 100%)',
+            display: 'flex',
+            flexDirection: 'column',
+            justifyContent: 'space-between',
+            gap: '1.15rem',
+          }}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span className="badge" style={{ borderColor: 'var(--crest-cyan)', color: 'var(--crest-cyan)' }}>
+                <Swords size={12} /> Real-Time 9×9 PvP
               </span>
-              <span className="badge">
-                <Sparkles size={12} color="var(--accent-primary)" /> {totalStars} / 300 Campaign
-                Stars
+              <span className="badge" style={{ color: 'var(--accent-secondary)' }}>
+                <Crown size={12} /> {profile.rank_tier} • {profile.mmr} MMR
               </span>
             </div>
 
-            <h1
+            {/* Visual VS Crest Banner */}
+            <div
               style={{
-                fontFamily: "'Space Grotesk', sans-serif",
-                fontSize: 'clamp(1.75rem, 3.5vw, 2.5rem)',
-                lineHeight: 1.1,
-                fontWeight: 700,
+                display: 'grid',
+                gridTemplateColumns: '1fr auto 1fr',
+                alignItems: 'center',
+                gap: '0.6rem',
+                background: 'rgba(0, 0, 0, 0.22)',
+                borderRadius: '16px',
+                padding: '0.9rem',
+                border: '1px solid var(--border-subtle)',
               }}
             >
-              Out-deduce rivals. Claim the 9×9 Dominion.
-            </h1>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+                <div className="player-avatar-orb" style={{ width: 38, height: 38, fontSize: '0.95rem' }}>
+                  {profile.handle.slice(0, 2).toUpperCase()}
+                </div>
+                <div>
+                  <div style={{ fontWeight: 800, fontSize: '0.92rem' }}>{profile.handle}</div>
+                  <div style={{ fontSize: '0.7rem', color: 'var(--crest-cyan)', fontWeight: 700 }}>
+                    CYAN CREST
+                  </div>
+                </div>
+              </div>
 
-            <p style={{ color: 'var(--text-secondary)', fontSize: '0.98rem', lineHeight: 1.55 }}>
-              Contest shared 3×3 Sectors in real-time multiplayer duels, fuel Tactical Glyph cards
-              through pure solving accuracy, and conquer 100 handcrafted biome trials and 10 Boss
-              Encounters.
-            </p>
+              <div
+                className="arcade-title"
+                style={{
+                  fontWeight: 800,
+                  fontSize: '1.25rem',
+                  color: '#facc15',
+                  textShadow: '0 0 14px rgba(250, 204, 21, 0.5)',
+                }}
+              >
+                VS
+              </div>
 
-            <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', marginTop: '0.25rem' }}>
-              <button
-                type="button"
-                className="primary-btn"
+              <div style={{ textAlign: 'right' }}>
+                <div style={{ fontWeight: 800, fontSize: '0.92rem', color: 'var(--crest-crimson)' }}>
+                  CHALLENGER
+                </div>
+                <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', fontWeight: 700 }}>
+                  9 SECTORS • CARDS
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.65rem' }}>
+              <ArcadeButton
+                variant="gold"
+                size="lg"
+                shimmer
+                fullWidth
                 onClick={() => onOpenMultiplayer('casual')}
               >
-                <Swords size={17} /> Enter Multiplayer Arena
-              </button>
-              <button
-                type="button"
-                className="secondary-btn"
-                onClick={() => onPlayCampaignLevel(nextLevelNum)}
+                <Swords size={18} /> Battle Online
+              </ArcadeButton>
+
+              <ArcadeButton
+                variant="cyan"
+                size="lg"
+                fullWidth
+                onClick={() => onOpenMultiplayer('ranked')}
               >
-                <Compass size={17} /> Continue Campaign (Lv. {nextLevelNum})
-              </button>
-              <button
-                type="button"
-                className="secondary-btn"
-                onClick={() => onStartClassic('medium')}
-              >
-                <Grid size={17} /> Quick Classic Grid
-              </button>
+                <Trophy size={18} /> Ranked ({profile.mmr})
+              </ArcadeButton>
             </div>
           </div>
 
-          {/* Next Boss & Ranked Telemetry Card */}
+          {/* Instant 0ms Room Creation / Room Code Join Bar */}
           <div
             style={{
               background: 'var(--surface-2)',
+              borderRadius: '15px',
+              padding: '0.8rem',
               border: '1px solid var(--border-subtle)',
-              borderRadius: '16px',
-              padding: '1.15rem',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.6rem',
+            }}
+          >
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <ArcadeButton
+                variant="emerald"
+                size="sm"
+                style={{ flex: 1 }}
+                onClick={() => onInstantCreateRoom(false)}
+              >
+                <KeyRound size={14} /> Instant Friend Room
+              </ArcadeButton>
+
+              <ArcadeButton
+                variant="crimson"
+                size="sm"
+                style={{ flex: 1 }}
+                onClick={() => onInstantCreateRoom(true)}
+              >
+                <Bot size={14} /> Quick Bot Duel
+              </ArcadeButton>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const cleaned = quickCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+                if (cleaned.length >= 4) onInstantJoinCode(cleaned);
+              }}
+              style={{ display: 'flex', gap: '0.45rem' }}
+            >
+              <input
+                type="text"
+                placeholder="ENTER ROOM CODE (E.G. K9X4P2)"
+                value={quickCode}
+                onChange={(e) => setQuickCode(e.target.value.toUpperCase())}
+                maxLength={8}
+                className="tabular-nums"
+                style={{
+                  flex: 1,
+                  padding: '0.48rem 0.75rem',
+                  borderRadius: '10px',
+                  background: 'var(--surface-1)',
+                  border: '1.5px solid var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                  fontWeight: 800,
+                  fontSize: '0.82rem',
+                  letterSpacing: '0.08em',
+                }}
+              />
+              <ArcadeButton type="submit" variant="neutral" size="sm">
+                Join
+              </ArcadeButton>
+            </form>
+          </div>
+        </SpotlightCard>
+
+        {/* RIGHT STACK: 100-LEVEL SAGA + QUICK SOLO */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
+          {/* SAGA WORLD PORTAL */}
+          <SpotlightCard
+            accentColor="var(--accent-danger)"
+            style={{
+              background:
+                'linear-gradient(145deg, var(--surface-1), color-mix(in srgb, var(--surface-2) 82%, var(--accent-danger) 18%))',
               display: 'flex',
               flexDirection: 'column',
               gap: '0.8rem',
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span
-                style={{
-                  fontSize: '0.75rem',
-                  fontWeight: 800,
-                  letterSpacing: '0.06em',
-                  textTransform: 'uppercase',
-                  color: 'var(--accent-danger)',
-                }}
-              >
-                Chapter Boss Spotlight • Level {upcomingBossLevel}
+              <span className="badge">
+                <Compass size={12} color="var(--accent-success)" /> 100-Level Saga
               </span>
-              <span className="badge">{nextLevel.chapterName}</span>
+              <span className="badge tabular-nums">
+                <Star size={12} fill="#facc15" color="#facc15" /> {totalStars} / 300
+              </span>
             </div>
-            {upcomingBoss && (
-              <>
-                <div>
-                  <div style={{ fontSize: '1.18rem', fontWeight: 800 }}>{upcomingBoss.name}</div>
-                  <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                    {upcomingBoss.title} • Signature: <strong>{upcomingBoss.abilityName}</strong>
-                  </div>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem' }}>
+              <div>
+                <div className="arcade-title" style={{ fontSize: '1.22rem', fontWeight: 800 }}>
+                  Lv. {nextLevelNum}: {nextLevel.title}
                 </div>
-                <p
+                <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                  {nextLevel.chapterName} • {nextLevel.objectiveSummary}
+                </div>
+              </div>
+              {nextBoss && (
+                <button
+                  type="button"
+                  onClick={() => onPlayCampaignLevel(nextBossNum)}
+                  className="badge"
                   style={{
-                    fontSize: '0.84rem',
-                    fontStyle: 'italic',
-                    color: 'var(--text-secondary)',
-                    borderLeft: `3px solid ${upcomingBoss.accentColor}`,
-                    paddingLeft: '0.65rem',
+                    cursor: 'pointer',
+                    borderColor: nextBoss.accentColor,
+                    color: nextBoss.accentColor,
+                    padding: '0.35rem 0.65rem',
                   }}
+                  title={`Boss Battle Lv.${nextBossNum}: ${nextBoss.name}`}
                 >
-                  “{upcomingBoss.quote}”
-                </p>
-                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem' }}>
-                  <button
-                    type="button"
-                    className="secondary-btn"
-                    style={{ flex: 1, fontSize: '0.8rem', padding: '0.5rem' }}
-                    onClick={onOpenCampaign}
-                  >
-                    View 100-Level Atlas
-                  </button>
-                  <button
-                    type="button"
-                    className="danger-btn"
-                    style={{ fontSize: '0.8rem' }}
-                    onClick={() => onPlayCampaignLevel(upcomingBossLevel)}
-                  >
-                    <Flame size={14} /> Challenge Boss
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
-      </section>
+                  <Flame size={13} /> Boss Lv.{nextBossNum}
+                </button>
+              )}
+            </div>
 
-      {/* Four Pillar Modes Grid */}
-      <section
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(255px, 1fr))',
-          gap: '1rem',
-        }}
-      >
-        <div className="glass-panel" style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <Grid size={22} color="var(--accent-primary)" />
-            <span className="badge">4 Tiers + Daily</span>
-          </div>
-          <h2 style={{ fontSize: '1.12rem', fontWeight: 700 }}>Classic Sudoku</h2>
-          <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', flex: 1 }}>
-            Pure logical craftsmanship across Easy, Medium, Hard, and Very Hard grids with smart
-            deduction hints and positional calligraphy notes.
-          </p>
-          <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
-            {(['easy', 'medium', 'hard', 'very_hard'] as Difficulty[]).map((d) => (
-              <button
-                key={d}
-                type="button"
-                className="secondary-btn"
-                style={{ padding: '0.38rem 0.65rem', fontSize: '0.76rem' }}
-                onClick={() => onStartClassic(d)}
+            <div style={{ display: 'flex', gap: '0.6rem' }}>
+              <ArcadeButton
+                variant="emerald"
+                size="md"
+                shimmer
+                style={{ flex: 1 }}
+                onClick={() => onPlayCampaignLevel(nextLevelNum)}
               >
-                {d.replace('_', ' ').toUpperCase()}
-              </button>
-            ))}
-          </div>
-        </div>
+                <Play size={16} fill="currentColor" /> Play Lv. {nextLevelNum}
+              </ArcadeButton>
+              <ArcadeButton variant="neutral" size="md" onClick={onOpenCampaign}>
+                World Map
+              </ArcadeButton>
+            </div>
+          </SpotlightCard>
 
-        <div className="glass-panel" style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <Compass size={22} color="var(--accent-success)" />
-            <span className="badge">5 Biomes • 10 Bosses</span>
-          </div>
-          <h2 style={{ fontSize: '1.12rem', fontWeight: 700 }}>100-Level Campaign</h2>
-          <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', flex: 1 }}>
-            Sawtooth-paced progression rotating Relic Harvests, Digit Hunts, Frost Seals, Umbral
-            Fog, and reactive Boss Battles every 10th level.
-          </p>
-          <button type="button" className="secondary-btn" onClick={onOpenCampaign}>
-            Explore Campaign Map
-          </button>
-        </div>
-
-        <div className="glass-panel" style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <Swords size={22} color="var(--accent-secondary)" />
-            <span className="badge">Rooms & Global Queue</span>
-          </div>
-          <h2 style={{ fontSize: '1.12rem', fontWeight: 700 }}>Casual & Friend Duels</h2>
-          <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', flex: 1 }}>
-            Queue globally, create a 6-character Private Room code, choose Dominion Control or
-            Parallel Sprint, or challenge online friends directly.
-          </p>
-          <button
-            type="button"
-            className="secondary-btn"
-            onClick={() => onOpenMultiplayer('private')}
-          >
-            Create Room / Queue Casual
-          </button>
-        </div>
-
-        <div className="glass-panel" style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <Trophy size={22} color="#f59e0b" />
-            <span className="badge">{profile.rank_tier}</span>
-          </div>
-          <h2 style={{ fontSize: '1.12rem', fontWeight: 700 }}>Ranked Dominion Ladder</h2>
-          <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', flex: 1 }}>
-            Standardized Hard-grade shared-grid territory warfare. Equal tournament cards, strict
-            Overheat lockouts, and live Elo/MMR tier promotion.
-          </p>
-          <button
-            type="button"
-            className="primary-btn"
-            onClick={() => onOpenMultiplayer('ranked')}
-          >
-            Queue Ranked ({profile.mmr} MMR)
-          </button>
-        </div>
-      </section>
-
-      {/* Tactical Deck Loadout Customizer */}
-      <section className="glass-panel" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: '0.5rem',
-          }}
-        >
-          <div>
-            <h2 style={{ fontSize: '1.15rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-              <Zap size={18} color="var(--accent-secondary)" /> Tactical Glyph Deck (3 Equipped)
-            </h2>
-            <p style={{ fontSize: '0.83rem', color: 'var(--text-secondary)' }}>
-              Earned purely via in-match solving Focus Energy (0→10⚡). Ranked enforces max 1
-              Disruption card so Sudoku deduction skill always decides the victor.
-            </p>
-          </div>
-          <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
-            {profile.equipped_cards.map((id) => (
-              <span
-                key={id}
-                className="badge"
-                style={{ borderColor: TACTICAL_CARDS[id].accentHex }}
-              >
-                {TACTICAL_CARDS[id].name} ({TACTICAL_CARDS[id].energyCost}⚡)
+          {/* SOLO & DAILY MEDALLIONS */}
+          <SpotlightCard style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span className="arcade-title" style={{ fontWeight: 800, fontSize: '1rem' }}>
+                Classic Solo & Daily
               </span>
-            ))}
-          </div>
-        </div>
-
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fill, minmax(235px, 1fr))',
-            gap: '0.75rem',
-          }}
-        >
-          {ALL_CARDS.map((card) => {
-            const equipped = profile.equipped_cards.includes(card.id);
-            return (
-              <button
-                key={card.id}
-                type="button"
-                onClick={() => toggleCardInDeck(card.id)}
-                style={{
-                  background: equipped ? 'var(--surface-3)' : 'var(--surface-2)',
-                  border: `1.5px solid ${equipped ? card.accentHex : 'var(--border-subtle)'}`,
-                  borderRadius: '14px',
-                  padding: '0.85rem',
-                  textAlign: 'left',
-                  color: 'var(--text-primary)',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '0.35rem',
-                }}
+              <ArcadeButton
+                variant="gold"
+                size="sm"
+                onClick={() =>
+                  onStartClassic('hard', `daily-${todayIso}`, `Daily Trial (${todayIso})`)
+                }
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span
-                    style={{
-                      fontSize: '0.68rem',
-                      fontWeight: 800,
-                      textTransform: 'uppercase',
-                      color: card.accentHex,
-                    }}
-                  >
-                    {card.slot} • {card.energyCost}⚡ • {card.cooldownSec}s CD
-                  </span>
-                  {equipped && (
-                    <span
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '2px',
-                        fontSize: '0.7rem',
-                        fontWeight: 800,
-                        color: 'var(--accent-success)',
-                      }}
-                    >
-                      <Check size={13} /> Equipped
-                    </span>
-                  )}
-                </div>
-                <div style={{ fontWeight: 700, fontSize: '0.95rem' }}>{card.name}</div>
-                <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', lineHeight: 1.35 }}>
-                  {card.description}
-                </div>
-                <div
-                  style={{
-                    fontSize: '0.72rem',
-                    color: 'var(--text-muted)',
-                    marginTop: '0.2rem',
-                    display: 'flex',
-                    alignItems: 'flex-start',
-                    gap: '0.3rem',
-                  }}
-                >
-                  <Shield size={12} style={{ flexShrink: 0, marginTop: '2px' }} />
-                  <span>{card.counterplay}</span>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      </section>
+                <Calendar size={13} /> Daily Grid
+              </ArcadeButton>
+            </div>
 
-      {/* 5 Board Skins Gallery */}
-      <section className="glass-panel" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-        <div>
-          <h2 style={{ fontSize: '1.1rem', fontWeight: 700 }}>
-            Visual Identities & Board Skins (WCAG High-Contrast Numerals)
-          </h2>
-          <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-            Every biome transforms surface materials, 3×3 sector joinery, and synthesized harmonic
-            timbres while preserving instant digit legibility.
-          </p>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '0.45rem' }}>
+              {(
+                [
+                  { id: 'easy', label: 'Easy', clues: '40' },
+                  { id: 'medium', label: 'Med', clues: '33' },
+                  { id: 'hard', label: 'Hard', clues: '28' },
+                  { id: 'very_hard', label: 'Expert', clues: '24' },
+                ] as const
+              ).map((tier) => (
+                <button
+                  key={tier.id}
+                  type="button"
+                  onClick={() => onStartClassic(tier.id)}
+                  className="tool-btn"
+                  style={{ padding: '0.6rem 0.3rem' }}
+                >
+                  <span style={{ fontSize: '0.84rem', fontWeight: 800 }}>{tier.label}</span>
+                  <span className="tabular-nums" style={{ fontSize: '0.64rem', color: 'var(--text-secondary)' }}>
+                    {tier.clues} Clues
+                  </span>
+                </button>
+              ))}
+            </div>
+          </SpotlightCard>
         </div>
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
-            gap: '0.7rem',
-          }}
-        >
-          {SKIN_LIST.map((s) => {
-            const active = s.id === skin;
-            return (
+      </div>
+
+      {/* EQUIPPED BATTLE HAND & QUICK SKIN STRIP */}
+      <SpotlightCard style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <Zap size={18} color="var(--accent-secondary)" />
+            <span className="arcade-title" style={{ fontWeight: 800, fontSize: '1.02rem' }}>
+              Equipped Battle Deck
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+            {SKIN_LIST.map((s) => (
               <button
                 key={s.id}
                 type="button"
                 onClick={() => onChangeSkin(s.id)}
+                title={`Switch Board Theme: ${s.name}`}
                 style={{
-                  background: 'var(--surface-2)',
-                  border: `2px solid ${active ? 'var(--accent-primary)' : 'var(--border-subtle)'}`,
-                  borderRadius: '13px',
-                  padding: '0.8rem',
-                  textAlign: 'left',
-                  color: 'var(--text-primary)',
+                  width: 24,
+                  height: 24,
+                  borderRadius: '50%',
+                  background: `linear-gradient(135deg, ${s.previewSwatches[0]} 45%, ${s.previewSwatches[1]} 100%)`,
+                  border:
+                    s.id === skin
+                      ? '2.5px solid var(--text-primary)'
+                      : '1.5px solid var(--border-subtle)',
                   cursor: 'pointer',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '0.4rem',
+                  transform: s.id === skin ? 'scale(1.14)' : 'scale(1)',
                 }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <div style={{ display: 'flex', gap: '5px' }}>
-                    {s.previewSwatches.map((hex, i) => (
-                      <span
-                        key={i}
-                        style={{
-                          width: 16,
-                          height: 16,
-                          borderRadius: '50%',
-                          background: hex,
-                          border: '1px solid rgba(255,255,255,0.35)',
-                        }}
-                      />
-                    ))}
-                  </div>
-                  <span style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--text-muted)' }}>
-                    {s.isLight ? 'DAYLIGHT' : 'DARK'}
-                  </span>
-                </div>
-                <div style={{ fontWeight: 700, fontSize: '0.92rem' }}>{s.name}</div>
-                <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', lineHeight: 1.3 }}>
-                  {s.subtitle}
-                </div>
-              </button>
-            );
-          })}
+              />
+            ))}
+            <ArcadeButton variant="neutral" size="sm" onClick={onOpenArmory}>
+              <Layers size={14} /> Customize Deck & Skins
+            </ArcadeButton>
+          </div>
         </div>
-      </section>
+
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+            gap: '0.75rem',
+          }}
+        >
+          {profile.equipped_cards.map((cid) => (
+            <HoloBattleCard key={cid} cardId={cid} compact equipped onClick={onOpenArmory} />
+          ))}
+        </div>
+      </SpotlightCard>
     </div>
   );
 };

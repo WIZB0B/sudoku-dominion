@@ -2,6 +2,7 @@ import React from 'react';
 import { Zap } from 'lucide-react';
 import { TACTICAL_CARDS } from '../../shared/cards';
 import type { CardId } from '../../shared/types';
+import { HoloBattleCard } from './ui/ArcadePrimitives';
 
 export interface TacticalDeckBarProps {
   cards: CardId[];
@@ -24,25 +25,31 @@ export const TacticalDeckBar: React.FC<TacticalDeckBarProps> = ({
     <div className="deck-bar">
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <span
+          className="arcade-title"
           style={{
             display: 'inline-flex',
             alignItems: 'center',
-            gap: '0.35rem',
-            fontSize: '0.8rem',
-            fontWeight: 700,
-            textTransform: 'uppercase',
+            gap: '0.38rem',
+            fontSize: '0.84rem',
+            fontWeight: 800,
             letterSpacing: '0.06em',
-            color: 'var(--text-secondary)',
+            color: 'var(--text-primary)',
           }}
         >
-          <Zap size={15} color="var(--accent-secondary)" /> Tactical Glyphs
+          <Zap size={15} color="#facc15" fill="#facc15" /> Battle Hand
         </span>
-        <span className="tabular-nums" style={{ fontSize: '0.84rem', fontWeight: 800 }}>
-          {energy} / 10 ⚡ Focus
+        <span
+          className="badge tabular-nums"
+          style={{
+            borderColor: energy >= 4 ? '#facc15' : 'var(--border-subtle)',
+            color: energy >= 4 ? '#facc15' : 'var(--text-secondary)',
+          }}
+        >
+          {energy} / 10 ⚡ Mana
         </span>
       </div>
 
-      <div className="energy-pips" aria-label={`Focus Energy ${energy} out of 10`}>
+      <div className="energy-pips" aria-label={`Focus Mana ${energy} out of 10`}>
         {Array.from({ length: 10 }, (_, i) => (
           <div key={i} className={`energy-pip ${i < energy ? 'filled' : ''}`} />
         ))}
@@ -58,56 +65,15 @@ export const TacticalDeckBar: React.FC<TacticalDeckBarProps> = ({
           const ready = !disabled && canAfford && cdLeft === 0;
 
           return (
-            <button
+            <HoloBattleCard
               key={id}
-              type="button"
-              className={`tactical-card-btn ${ready ? 'ready' : ''}`}
+              cardId={id}
+              compact
+              ready={ready}
               disabled={!ready}
+              cooldownLeftSec={cdLeft}
               onClick={() => onCastCard(id)}
-              title={`${def.name}: ${def.description}`}
-            >
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  width: '100%',
-                }}
-              >
-                <span
-                  style={{
-                    fontSize: '0.66rem',
-                    fontWeight: 800,
-                    textTransform: 'uppercase',
-                    color: def.accentHex,
-                  }}
-                >
-                  {def.slot}
-                </span>
-                <span
-                  className="tabular-nums"
-                  style={{
-                    fontSize: '0.72rem',
-                    fontWeight: 800,
-                    color: canAfford ? 'var(--accent-secondary)' : 'var(--text-muted)',
-                  }}
-                >
-                  {cdLeft > 0 ? `${cdLeft}s` : `${def.energyCost}⚡`}
-                </span>
-              </div>
-              <div style={{ fontWeight: 700, fontSize: '0.82rem', lineHeight: 1.15 }}>
-                {def.name}
-              </div>
-              <div
-                style={{
-                  fontSize: '0.68rem',
-                  color: 'var(--text-secondary)',
-                  lineHeight: 1.2,
-                }}
-              >
-                {def.tagline}
-              </div>
-            </button>
+            />
           );
         })}
       </div>

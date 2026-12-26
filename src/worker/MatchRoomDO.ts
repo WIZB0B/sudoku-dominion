@@ -27,18 +27,26 @@ interface InternalRoomState extends PublicRoomSnapshot {
   seed: string;
   solution: number[]; // Strictly server-only! Never sent to clients.
   settled: boolean;
+  roundNumber: number;
 }
 
 interface WsAttachment {
   sessionId: string;
   playerId: string | null;
+  sessionKey: string | null;
   slot: 'A' | 'B' | 'spectator';
 }
 
-const MATCH_DURATION_MS = 6 * 60 * 1000; // 6 minutes competitive round
-const COUNTDOWN_MS = 3200;
+const MATCH_DURATION_MS = 6 * 60 * 1000;
+const COUNTDOWN_MS = 2600; // Snappy 3-2-1 arcade countdown
+
+const VALID_DIFFS = new Set<Difficulty>(['easy', 'medium', 'hard', 'very_hard']);
+const VALID_QUEUES = new Set<QueueType>(['casual', 'ranked', 'private']);
+const VALID_MODES = new Set<MultiplayerRulesMode>(['dominion', 'sprint']);
 
 export class MatchRoomDO extends DurableObject<Env> {
+  private memState: InternalRoomState | null = null;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
@@ -53,42 +61,55 @@ export class MatchRoomDO extends DurableObject<Env> {
   }
 
   private loadState(): InternalRoomState | null {
+    if (this.memState) return this.memState;
     const rows = this.ctx.storage.sql
       .exec<{ payload: string }>('SELECT payload FROM room_store WHERE id = 1')
       .toArray();
     if (rows.length === 0) return null;
-    return JSON.parse(rows[0].payload) as InternalRoomState;
+    this.memState = JSON.parse(rows[0].payload) as InternalRoomState;
+    if (!this.memState.roundNumber) this.memState.roundNumber = 1;
+    return this.memState;
   }
 
   private saveState(state: InternalRoomState): void {
+    this.memState = state;
     this.ctx.storage.sql.exec(
       'INSERT INTO room_store (id, payload) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload',
       JSON.stringify(state)
     );
   }
 
+  private stripSprintIfDominion(p: PlayerMatchState | null, mode: MultiplayerRulesMode): PlayerMatchState | null {
+    if (!p) return null;
+    if (mode === 'sprint') return p;
+    const { sprintBoard: _sb, ...rest } = p;
+    return rest;
+  }
+
   private toPublicSnapshot(state: InternalRoomState): PublicRoomSnapshot {
     const now = Date.now();
     const activeEffects = state.activeEffects.filter((e) => e.expiresAt > now);
-    const { solution: _hidden, seed: _seed, settled: _settled, ...pub } = state;
+    const { solution: _hidden, seed: _seed, settled: _settled, players, ...pub } = state;
     return {
       ...pub,
+      players: {
+        A: this.stripSprintIfDominion(players.A, state.rulesMode),
+        B: this.stripSprintIfDominion(players.B, state.rulesMode),
+      },
       activeEffects,
       serverNow: now,
     };
   }
 
-  async initRoom(params: {
+  private ensureRoomState(params: {
     roomCode: string;
     queueType: QueueType;
     rulesMode: MultiplayerRulesMode;
     difficulty: Difficulty;
     cardsEnabled: boolean;
-  }): Promise<PublicRoomSnapshot> {
+  }): InternalRoomState {
     const existing = this.loadState();
-    if (existing) {
-      return this.toPublicSnapshot(existing);
-    }
+    if (existing) return existing;
 
     const seed = `${params.roomCode}-${crypto.randomUUID()}`;
     const effectiveDifficulty: Difficulty =
@@ -100,6 +121,7 @@ export class MatchRoomDO extends DurableObject<Env> {
 
     const initial: InternalRoomState = {
       roomCode: params.roomCode,
+      roundNumber: 1,
       queueType: params.queueType,
       rulesMode: effectiveMode,
       difficulty: effectiveDifficulty,
@@ -123,7 +145,7 @@ export class MatchRoomDO extends DurableObject<Env> {
           id: crypto.randomUUID(),
           timestamp: Date.now(),
           kind: 'system',
-          headline: `Room ${params.roomCode} initialized (${effectiveMode.toUpperCase()} • ${effectiveDifficulty.replace('_', ' ').toUpperCase()})`,
+          headline: `Arena ${params.roomCode} ready (${effectiveMode.toUpperCase()} • ${effectiveDifficulty.replace('_', ' ').toUpperCase()})`,
         },
       ],
       players: { A: null, B: null },
@@ -132,16 +154,18 @@ export class MatchRoomDO extends DurableObject<Env> {
     };
 
     this.saveState(initial);
-    console.log(
-      JSON.stringify({
-        message: 'room_initialized',
-        roomCode: params.roomCode,
-        queueType: params.queueType,
-        rulesMode: effectiveMode,
-        difficulty: effectiveDifficulty,
-      })
-    );
-    return this.toPublicSnapshot(initial);
+    return initial;
+  }
+
+  async initRoom(params: {
+    roomCode: string;
+    queueType: QueueType;
+    rulesMode: MultiplayerRulesMode;
+    difficulty: Difficulty;
+    cardsEnabled: boolean;
+  }): Promise<PublicRoomSnapshot> {
+    const state = this.ensureRoomState(params);
+    return this.toPublicSnapshot(state);
   }
 
   async getSnapshot(): Promise<PublicRoomSnapshot | null> {
@@ -150,16 +174,28 @@ export class MatchRoomDO extends DurableObject<Env> {
   }
 
   override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const matchPath = url.pathname.match(/\/api\/ws\/match\/([A-Za-z0-9_-]{3,16})$/);
+    const roomCode = (matchPath?.[1] ?? 'ARENA1').toUpperCase();
+
     if (request.headers.get('Upgrade') !== 'websocket') {
       const snap = await this.getSnapshot();
       if (!snap) return Response.json({ error: 'Room not found' }, { status: 404 });
       return Response.json(snap);
     }
 
-    const state = this.loadState();
-    if (!state) {
-      return new Response('Room not initialized', { status: 404 });
-    }
+    const qParam = (url.searchParams.get('queue') ?? 'private') as QueueType;
+    const mParam = (url.searchParams.get('mode') ?? 'dominion') as MultiplayerRulesMode;
+    const dParam = (url.searchParams.get('diff') ?? 'medium') as Difficulty;
+    const cParam = url.searchParams.get('cards') !== '0';
+
+    const state = this.ensureRoomState({
+      roomCode,
+      queueType: VALID_QUEUES.has(qParam) ? qParam : 'private',
+      rulesMode: VALID_MODES.has(mParam) ? mParam : 'dominion',
+      difficulty: VALID_DIFFS.has(dParam) ? dParam : 'medium',
+      cardsEnabled: cParam,
+    });
 
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
@@ -168,9 +204,40 @@ export class MatchRoomDO extends DurableObject<Env> {
     const attachment: WsAttachment = {
       sessionId: crypto.randomUUID(),
       playerId: null,
+      sessionKey: null,
       slot: 'spectator',
     };
-    server.serializeAttachment(attachment);
+
+    // Zero-RTT Fast Join directly from WebSocket query parameters!
+    const pid = url.searchParams.get('pid');
+    const handle = url.searchParams.get('handle');
+    if (pid && handle) {
+      const skey = url.searchParams.get('skey') ?? pid;
+      const crest = (url.searchParams.get('crest') ?? 'cyan') as CrestColor;
+      const mmr = Number(url.searchParams.get('mmr') ?? '1200') || 1200;
+      const tier = url.searchParams.get('tier') ?? 'Silver';
+      const deckRaw = (url.searchParams.get('deck') ?? '')
+        .split(',')
+        .filter(Boolean) as CardId[];
+      const spawnBot = url.searchParams.get('bot') === '1';
+
+      await this.handleJoin(server, attachment, state, {
+        type: 'join',
+        playerId: pid,
+        sessionKey: skey,
+        handle,
+        crest,
+        mmr,
+        rankTier: tier,
+        equippedCards: deckRaw,
+      });
+
+      if (spawnBot && state.status === 'waiting' && !state.players.B) {
+        await this.handleAddBot(state);
+      }
+    } else {
+      server.serializeAttachment(attachment);
+    }
 
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -193,6 +260,7 @@ export class MatchRoomDO extends DurableObject<Env> {
     const attachment = (ws.deserializeAttachment() as WsAttachment | null) ?? {
       sessionId: crypto.randomUUID(),
       playerId: null,
+      sessionKey: null,
       slot: 'spectator',
     };
 
@@ -208,17 +276,21 @@ export class MatchRoomDO extends DurableObject<Env> {
       case 'focus_sector': {
         if (attachment.slot === 'A' || attachment.slot === 'B') {
           const p = state.players[attachment.slot];
-          if (p) {
+          if (p && p.focusedSector !== msg.sector) {
             p.focusedSector = msg.sector;
-            this.saveState(state);
-            this.broadcastSnapshot(state);
+            // Lightweight 46-byte delta frame (no SQLite write, no 5KB snapshot spam!)
+            this.broadcastExcept(ws, {
+              type: 'focus_update',
+              slot: attachment.slot,
+              sector: msg.sector,
+            });
           }
         }
         break;
       }
       case 'place_digit': {
         if (attachment.slot === 'A' || attachment.slot === 'B') {
-          await this.handlePlaceDigit(state, attachment.slot, msg.cellIndex, msg.digit);
+          await this.handlePlaceDigit(state, attachment.slot, msg.cellIndex, msg.digit, msg.seq);
         }
         break;
       }
@@ -242,6 +314,14 @@ export class MatchRoomDO extends DurableObject<Env> {
         }
         break;
       }
+      case 'forfeit': {
+        if (state.status === 'active' && (attachment.slot === 'A' || attachment.slot === 'B')) {
+          const winner: 'A' | 'B' = attachment.slot === 'A' ? 'B' : 'A';
+          const quitter = state.players[attachment.slot]?.handle ?? 'Opponent';
+          await this.finishMatch(state, `${quitter} forfeited the match`, winner);
+        }
+        break;
+      }
       case 'rematch': {
         if (state.status === 'finished' && (attachment.slot === 'A' || attachment.slot === 'B')) {
           await this.handleRematch(state);
@@ -257,7 +337,6 @@ export class MatchRoomDO extends DurableObject<Env> {
     const att = ws.deserializeAttachment() as WsAttachment | null;
     if (!att || (att.slot !== 'A' && att.slot !== 'B')) return;
 
-    // Check if another active socket still represents the same slot
     const stillConnected = this.ctx.getWebSockets().some((other) => {
       if (other === ws) return false;
       const oAtt = other.deserializeAttachment() as WsAttachment | null;
@@ -272,6 +351,14 @@ export class MatchRoomDO extends DurableObject<Env> {
     }
   }
 
+  private hasActiveSocketForSlot(slot: 'A' | 'B', excludeWs: WebSocket): boolean {
+    return this.ctx.getWebSockets().some((other) => {
+      if (other === excludeWs) return false;
+      const att = other.deserializeAttachment() as WsAttachment | null;
+      return att?.slot === slot;
+    });
+  }
+
   private async handleJoin(
     ws: WebSocket,
     attachment: WsAttachment,
@@ -280,27 +367,78 @@ export class MatchRoomDO extends DurableObject<Env> {
   ): Promise<void> {
     const isRanked = state.queueType === 'ranked';
     const deck = validateDeck(msg.equippedCards, isRanked);
+    const incomingKey = msg.sessionKey ?? msg.playerId;
+
+    // Already joined on this exact socket via fast-join URL params
+    if (
+      (attachment.slot === 'A' || attachment.slot === 'B') &&
+      attachment.sessionKey === incomingKey
+    ) {
+      this.sendTo(ws, {
+        type: 'snapshot',
+        snapshot: this.toPublicSnapshot(state),
+        assignedSlot: attachment.slot,
+      });
+      return;
+    }
 
     let assignedSlot: 'A' | 'B' | 'spectator' = 'spectator';
 
-    if (state.players.A?.playerId === msg.playerId) {
+    const matchAKey =
+      state.players.A &&
+      (state.players.A.sessionKey === incomingKey ||
+        (state.players.A.playerId === msg.playerId && !this.hasActiveSocketForSlot('A', ws)));
+    const matchBKey =
+      state.players.B &&
+      (state.players.B.sessionKey === incomingKey ||
+        (state.players.B.playerId === msg.playerId && !this.hasActiveSocketForSlot('B', ws)));
+
+    if (matchAKey && state.players.A) {
       assignedSlot = 'A';
       state.players.A.connected = true;
+      state.players.A.sessionKey = incomingKey;
       state.players.A.handle = msg.handle;
-    } else if (state.players.B?.playerId === msg.playerId) {
+    } else if (matchBKey && state.players.B) {
       assignedSlot = 'B';
       state.players.B.connected = true;
+      state.players.B.sessionKey = incomingKey;
       state.players.B.handle = msg.handle;
     } else if (!state.players.A) {
       assignedSlot = 'A';
-      state.players.A = this.createPlayerState('A', msg.playerId, msg.handle, 'cyan', msg.mmr, msg.rankTier, deck, false, state.givens);
+      state.players.A = this.createPlayerState(
+        'A',
+        msg.playerId,
+        incomingKey,
+        msg.handle,
+        'cyan',
+        msg.mmr,
+        msg.rankTier,
+        deck,
+        false,
+        state.givens
+      );
     } else if (!state.players.B) {
       assignedSlot = 'B';
       const secondCrest: CrestColor = state.players.A.crest === 'crimson' ? 'cyan' : 'crimson';
-      state.players.B = this.createPlayerState('B', msg.playerId, msg.handle, secondCrest, msg.mmr, msg.rankTier, deck, false, state.givens);
+      // If testing in 2 tabs of the same browser, distinguish handle cleanly!
+      const secondHandle =
+        state.players.A.handle === msg.handle ? `${msg.handle} (P2)` : msg.handle;
+      state.players.B = this.createPlayerState(
+        'B',
+        msg.playerId,
+        incomingKey,
+        secondHandle,
+        secondCrest,
+        msg.mmr,
+        msg.rankTier,
+        deck,
+        false,
+        state.givens
+      );
     }
 
     attachment.playerId = msg.playerId;
+    attachment.sessionKey = incomingKey;
     attachment.slot = assignedSlot;
     ws.serializeAttachment(attachment);
 
@@ -310,17 +448,13 @@ export class MatchRoomDO extends DurableObject<Env> {
       this.saveState(state);
     }
 
-    this.sendTo(ws, {
-      type: 'snapshot',
-      snapshot: this.toPublicSnapshot(state),
-      assignedSlot,
-    });
     this.broadcastSnapshot(state);
   }
 
   private createPlayerState(
     slot: 'A' | 'B',
     playerId: string,
+    sessionKey: string,
     handle: string,
     crest: CrestColor,
     mmr: number,
@@ -332,6 +466,7 @@ export class MatchRoomDO extends DurableObject<Env> {
     return {
       slot,
       playerId,
+      sessionKey,
       handle,
       crest,
       mmr: mmr || 1200,
@@ -355,13 +490,15 @@ export class MatchRoomDO extends DurableObject<Env> {
 
   private async handleAddBot(state: InternalRoomState): Promise<void> {
     if (state.status !== 'waiting' || state.players.B) return;
-    const botNames = ['Cipher-IX', 'Kuro-Automaton', 'Valkyrie-Grid', 'Solon-Echo'];
+    const botNames = ['Cipher-IX', 'Kuro-Mecha', 'Valkyrie-AI', 'Solon-Prime'];
     const idx = crypto.getRandomValues(new Uint32Array(1))[0] % botNames.length;
     const baseMmr = state.players.A?.mmr ?? 1200;
+    const botId = `bot-${crypto.randomUUID()}`;
 
     state.players.B = this.createPlayerState(
       'B',
-      `bot-${crypto.randomUUID()}`,
+      botId,
+      botId,
       `${botNames[idx]} [BOT]`,
       'crimson',
       baseMmr,
@@ -373,7 +510,7 @@ export class MatchRoomDO extends DurableObject<Env> {
 
     this.pushTelemetry(state, {
       kind: 'system',
-      headline: `${state.players.B.handle} entered the arena!`,
+      headline: `${state.players.B.handle} locked in!`,
     });
 
     await this.startCountdown(state);
@@ -395,13 +532,13 @@ export class MatchRoomDO extends DurableObject<Env> {
 
     state.activeEffects = state.activeEffects.filter((e) => e.expiresAt > now);
 
-    if (state.status === 'countdown' && state.countdownEndsAt && now >= state.countdownEndsAt) {
+    if (state.status === 'countdown' && state.countdownEndsAt && now >= state.countdownEndsAt - 50) {
       state.status = 'active';
       state.startedAt = now;
       state.endsAt = now + MATCH_DURATION_MS;
       this.pushTelemetry(state, {
         kind: 'system',
-        headline: 'DUEL LIVE — Claim 3x3 Sectors and chain Nexus deductions!',
+        headline: 'FIGHT! Claim 3x3 Sectors & chain Nexus combos!',
       });
       this.saveState(state);
       this.broadcastSnapshot(state);
@@ -415,7 +552,6 @@ export class MatchRoomDO extends DurableObject<Env> {
         return;
       }
 
-      // If Player B is an AI Rival Bot, perform an authentic logical move tick
       if (state.players.B?.isBot) {
         await this.performBotTick(state);
       }
@@ -433,13 +569,13 @@ export class MatchRoomDO extends DurableObject<Env> {
     if (state.players.B?.isBot) {
       const botInterval =
         state.difficulty === 'easy'
-          ? 5600
+          ? 5400
           : state.difficulty === 'medium'
-          ? 4500
+          ? 4400
           : state.difficulty === 'hard'
-          ? 3800
-          : 3300;
-      const jitter = (crypto.getRandomValues(new Uint32Array(1))[0] % 1400) - 500;
+          ? 3700
+          : 3200;
+      const jitter = (crypto.getRandomValues(new Uint32Array(1))[0] % 1300) - 450;
       const nextTick = Math.min(state.endsAt, now + botInterval + jitter);
       await this.ctx.storage.setAlarm(nextTick);
     } else {
@@ -453,7 +589,6 @@ export class MatchRoomDO extends DurableObject<Env> {
     const now = Date.now();
     if (bot.lockoutUntil > now) return;
 
-    // Locked cells from Player A's Cryo Lock
     const frozenByA = new Set<number>();
     for (const eff of state.activeEffects) {
       if (eff.cardId === 'cryo_lock' && eff.casterSlot === 'A' && eff.expiresAt > now) {
@@ -468,7 +603,6 @@ export class MatchRoomDO extends DurableObject<Env> {
     const sector = getSector(hint.cellIndex);
     bot.focusedSector = sector;
 
-    // Occasionally cast Sovereign Surge or Cryo Lock when Energy >= 5
     if (state.cardsEnabled && bot.energy >= 5 && now - bot.lastCardCastAt > 9000) {
       if ((bot.cardCooldowns.sovereign_surge ?? 0) <= now) {
         await this.handleCastCard(state, 'B', 'sovereign_surge');
@@ -485,7 +619,8 @@ export class MatchRoomDO extends DurableObject<Env> {
     state: InternalRoomState,
     slot: 'A' | 'B',
     cellIndex: number,
-    digit: number
+    digit: number,
+    seq?: number
   ): Promise<void> {
     if (state.status !== 'active') return;
     if (cellIndex < 0 || cellIndex >= 81 || digit < 1 || digit > 9) return;
@@ -503,7 +638,6 @@ export class MatchRoomDO extends DurableObject<Env> {
     const activeBoard = state.rulesMode === 'sprint' ? player.sprintBoard! : state.board;
     if (activeBoard[cellIndex] !== 0) return;
 
-    // Check if cell is frozen by opponent's Cryo Lock
     const isCryoLocked = state.activeEffects.some(
       (e) =>
         e.cardId === 'cryo_lock' &&
@@ -526,7 +660,7 @@ export class MatchRoomDO extends DurableObject<Env> {
       const lockoutMs =
         state.queueType === 'ranked'
           ? 3500 + Math.min(3, player.mistakes - 1) * 1500
-          : 3500;
+          : 3000;
       player.lockoutUntil = now + lockoutMs;
 
       this.pushTelemetry(state, {
@@ -540,6 +674,7 @@ export class MatchRoomDO extends DurableObject<Env> {
         type: 'move_result',
         slot,
         cellIndex,
+        seq,
         correct: false,
         pointsDelta: -penalty,
         snapshot: this.toPublicSnapshot(state),
@@ -547,7 +682,6 @@ export class MatchRoomDO extends DurableObject<Env> {
       return;
     }
 
-    // Valid deduction!
     activeBoard[cellIndex] = digit;
     if (state.rulesMode === 'dominion') {
       state.cellOwners[cellIndex] = slot;
@@ -570,7 +704,6 @@ export class MatchRoomDO extends DurableObject<Env> {
     const comboMult = 1 + Math.min(player.combo - 1, 6) * 0.15;
     let earnedPoints = Math.round(basePoints * comboMult);
 
-    // Sovereign Surge 2x check
     const surge = state.activeEffects.find(
       (e) =>
         e.cardId === 'sovereign_surge' &&
@@ -586,7 +719,6 @@ export class MatchRoomDO extends DurableObject<Env> {
       }
     }
 
-    // Siphon Pulse check (if opponent cast Siphon Pulse and owns >=1 cell in this sector)
     const sectorIdx = getSector(cellIndex);
     const opponentHasPresenceInSector =
       state.rulesMode === 'dominion' &&
@@ -601,7 +733,6 @@ export class MatchRoomDO extends DurableObject<Env> {
       opponent.energy = Math.min(10, opponent.energy + 1);
     }
 
-    // Shatter adjacent opponent Cryo Lock cells!
     const ortho = getOrthogonalNeighbors(cellIndex);
     for (const eff of state.activeEffects) {
       if (eff.cardId === 'cryo_lock' && eff.casterSlot === opponentSlot && eff.lockedCells) {
@@ -629,10 +760,9 @@ export class MatchRoomDO extends DurableObject<Env> {
         this.pushTelemetry(state, {
           kind: 'sector',
           actorSlot: slot,
-          headline: `${player.handle} captured Sector ${sectorIdx + 1}! (+${secPts} pts)`,
+          headline: `${player.handle} captured Sector ${sectorIdx + 1}! (+${secPts})`,
         });
 
-        // Check Triad Resonance (3 captured sectors in a line)
         for (const triad of SECTOR_TRIADS) {
           if (
             triad.includes(sectorIdx) &&
@@ -651,7 +781,7 @@ export class MatchRoomDO extends DurableObject<Env> {
             this.pushTelemetry(state, {
               kind: 'triad',
               actorSlot: slot,
-              headline: `TRIAD RESONANCE! ${player.handle} linked Sectors ${triad.map((n) => n + 1).join('–')} (+250 pts)`,
+              headline: `TRIAD COMBO! ${player.handle} linked Sectors ${triad.map((n) => n + 1).join('–')} (+250)`,
             });
           }
         }
@@ -671,7 +801,7 @@ export class MatchRoomDO extends DurableObject<Env> {
       this.pushTelemetry(state, {
         kind: 'nexus',
         actorSlot: slot,
-        headline: `${player.handle} cracked a Nexus Cell! (+${totalDelta} pts, +${energyGain}⚡)`,
+        headline: `${player.handle} hit a 2x NEXUS! (+${totalDelta})`,
       });
     }
 
@@ -682,6 +812,7 @@ export class MatchRoomDO extends DurableObject<Env> {
       slot,
       cellIndex,
       digit,
+      seq,
       correct: true,
       pointsDelta: totalDelta,
       sectorCaptured,
@@ -689,13 +820,12 @@ export class MatchRoomDO extends DurableObject<Env> {
       snapshot: this.toPublicSnapshot(state),
     });
 
-    // Check board completion
     const boardComplete = activeBoard.every((v) => v !== 0);
     if (boardComplete) {
       const reason =
         state.rulesMode === 'sprint'
-          ? `${player.handle} completed the Sprint grid first!`
-          : 'All 81 Dominion cells resolved!';
+          ? `${player.handle} finished the Sprint grid first!`
+          : 'All 81 grid cells conquered!';
       await this.finishMatch(state, reason, state.rulesMode === 'sprint' ? slot : undefined);
     }
   }
@@ -737,7 +867,6 @@ export class MatchRoomDO extends DurableObject<Env> {
       return { justCapturedBy: 'B' };
     }
     if (emptyLeft === 0 && countA === countB) {
-      // Completing 9th cell breaks an exact even split!
       state.sectorOwners[sectorIdx] = lastMover;
       return { justCapturedBy: lastMover };
     }
@@ -762,7 +891,7 @@ export class MatchRoomDO extends DurableObject<Env> {
 
     if (player.energy < card.energyCost) return;
     if ((player.cardCooldowns[cardId] ?? 0) > now) return;
-    if (now - player.lastCardCastAt < 3000) return; // 3s Global Card GCD
+    if (now - player.lastCardCastAt < 3000) return;
 
     player.energy -= card.energyCost;
     player.lastCardCastAt = now;
@@ -771,7 +900,6 @@ export class MatchRoomDO extends DurableObject<Env> {
     const isOffensive =
       cardId === 'ink_shroud' || cardId === 'candidate_static' || cardId === 'siphon_pulse';
 
-    // Check if opponent has Aegis Ward active
     const opponentShielded = state.activeEffects.some(
       (e) => e.cardId === 'aegis_ward' && e.casterSlot === opponentSlot && e.expiresAt > now
     );
@@ -780,14 +908,13 @@ export class MatchRoomDO extends DurableObject<Env> {
       this.pushTelemetry(state, {
         kind: 'card',
         actorSlot: opponentSlot,
-        headline: `${opponent?.handle ?? 'Rival'}'s AEGIS WARD deflected ${card.name}!`,
+        headline: `${opponent?.handle ?? 'Rival'}'s AEGIS WARD blocked ${card.name}!`,
       });
       this.saveState(state);
       this.broadcastSnapshot(state);
       return;
     }
 
-    // If casting Aegis Ward, purge active negative effects on self
     if (cardId === 'aegis_ward') {
       state.activeEffects = state.activeEffects.filter(
         (e) =>
@@ -800,20 +927,20 @@ export class MatchRoomDO extends DurableObject<Env> {
       );
     }
 
-    let chosenSector = targetSector ?? opponent?.focusedSector ?? player.focusedSector ?? 4;
+    let resolvedSector = targetSector ?? opponent?.focusedSector ?? player.focusedSector ?? 4;
     let lockedCells: number[] | undefined;
     let logicHintCell: number | undefined;
 
     if (cardId === 'cryo_lock') {
-      chosenSector = targetSector ?? player.focusedSector ?? 4;
-      const openInSector = getSectorCells(chosenSector).filter((idx) => state.board[idx] === 0);
-      lockedCells = openInSector.slice(0, 2);
+      resolvedSector = targetSector ?? player.focusedSector ?? 4;
+      const candidates = getSectorCells(resolvedSector).filter((idx) => state.board[idx] === 0);
+      lockedCells = candidates.slice(0, 2);
     } else if (cardId === 'logic_lens') {
-      const activeBoard = state.rulesMode === 'sprint' ? player.sprintBoard! : state.board;
-      const hint = findBestLogicalCell(activeBoard);
-      if (hint) {
-        logicHintCell = hint.cellIndex;
-        chosenSector = getSector(hint.cellIndex);
+      const targetBoard = state.rulesMode === 'sprint' ? player.sprintBoard! : state.board;
+      const best = findBestLogicalCell(targetBoard);
+      if (best) {
+        logicHintCell = best.cellIndex;
+        resolvedSector = getSector(best.cellIndex);
       }
     }
 
@@ -822,7 +949,7 @@ export class MatchRoomDO extends DurableObject<Env> {
       cardId,
       casterSlot: slot,
       targetSlot: isOffensive || cardId === 'cryo_lock' ? opponentSlot : slot,
-      targetSector: chosenSector,
+      targetSector: resolvedSector,
       lockedCells,
       remainingCharges: cardId === 'sovereign_surge' ? 3 : undefined,
       expiresAt: now + card.durationSec * 1000,
@@ -832,11 +959,12 @@ export class MatchRoomDO extends DurableObject<Env> {
     this.pushTelemetry(state, {
       kind: 'card',
       actorSlot: slot,
-      headline: `${player.handle} cast ${card.name.toUpperCase()}!`,
+      headline: `${player.handle} unleashed ${card.name.toUpperCase()}!`,
       detail: card.tagline,
     });
 
     this.saveState(state);
+
     this.broadcast({
       type: 'card_cast',
       effect,
@@ -870,9 +998,18 @@ export class MatchRoomDO extends DurableObject<Env> {
     }
 
     await this.ctx.storage.deleteAlarm();
-    await this.settleMatchToSupabase(state);
+    // Broadcast finished state IMMEDIATELY in 0ms, and settle MMR to Supabase without blocking UI!
     this.saveState(state);
     this.broadcastSnapshot(state);
+
+    this.ctx.waitUntil(
+      this.settleMatchToSupabase(state).then(() => {
+        if (state.mmrDeltas) {
+          this.saveState(state);
+          this.broadcastSnapshot(state);
+        }
+      })
+    );
   }
 
   private async settleMatchToSupabase(state: InternalRoomState): Promise<void> {
@@ -881,71 +1018,74 @@ export class MatchRoomDO extends DurableObject<Env> {
 
     const pA = state.players.A;
     const pB = state.players.B;
-    // Skip Ranked MMR writes against AI Sparring Bots so bots cannot be farmed for Ranked points!
-    const effectiveQueueType: QueueType =
-      pB.isBot && state.queueType === 'ranked' ? 'casual' : state.queueType;
+    const samePlayerSelfTest = pA.playerId === pB.playerId;
 
-    const sectorsA = state.sectorOwners.filter((o) => o === 'A').length;
-    const sectorsB = state.sectorOwners.filter((o) => o === 'B').length;
+    const effectiveQueueType: QueueType =
+      (pB.isBot || samePlayerSelfTest) && state.queueType === 'ranked'
+        ? 'casual'
+        : state.queueType;
+
+    const sectorsA = state.sectorOwners.filter((s) => s === 'A').length;
+    const sectorsB = state.sectorOwners.filter((s) => s === 'B').length;
     const durationSec = state.startedAt
       ? Math.max(1, Math.round((Date.now() - state.startedAt) / 1000))
       : 0;
 
-    const isUuid = (v: string) =>
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+    const isUuid = (id: string) =>
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 
     const uuidA = !pA.isBot && isUuid(pA.playerId) ? pA.playerId : null;
-    const uuidB = !pB.isBot && isUuid(pB.playerId) ? pB.playerId : null;
-    const winnerId =
+    const uuidB = !pB.isBot && !samePlayerSelfTest && isUuid(pB.playerId) ? pB.playerId : null;
+    const winnerUuid =
       state.winnerSlot === 'A' ? uuidA : state.winnerSlot === 'B' ? uuidB : null;
+
+    const ledgerCode =
+      state.roundNumber > 1 ? `${state.roomCode}-R${state.roundNumber}` : state.roomCode;
 
     if (!this.env.WORKER_SETTLEMENT_SECRET || !this.env.SUPABASE_URL) return;
 
     try {
-      const resp = await fetch(
-        `${this.env.SUPABASE_URL}/rest/v1/rpc/settle_multiplayer_match`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            apikey: this.env.SUPABASE_PUBLISHABLE_KEY,
-            Authorization: `Bearer ${this.env.SUPABASE_PUBLISHABLE_KEY}`,
-          },
-          body: JSON.stringify({
-            p_settlement_key: this.env.WORKER_SETTLEMENT_SECRET,
-            p_room_code: state.roomCode,
-            p_queue_type: effectiveQueueType,
-            p_rules_mode: state.rulesMode,
-            p_difficulty: state.difficulty,
-            p_player_a_id: uuidA,
-            p_player_a_handle: pA.handle,
-            p_player_a_score: pA.score,
-            p_player_a_sectors: sectorsA,
-            p_player_b_id: uuidB,
-            p_player_b_handle: pB.handle,
-            p_player_b_score: pB.score,
-            p_player_b_sectors: sectorsB,
-            p_winner_id: winnerId,
-            p_duration_sec: durationSec,
-          }),
-        }
-      );
+      const resp = await fetch(`${this.env.SUPABASE_URL}/rest/v1/rpc/settle_multiplayer_match`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: this.env.SUPABASE_PUBLISHABLE_KEY,
+          Authorization: `Bearer ${this.env.SUPABASE_PUBLISHABLE_KEY}`,
+        },
+        body: JSON.stringify({
+          p_settlement_key: this.env.WORKER_SETTLEMENT_SECRET,
+          p_room_code: ledgerCode,
+          p_queue_type: effectiveQueueType,
+          p_rules_mode: state.rulesMode,
+          p_difficulty: state.difficulty,
+          p_player_a_id: uuidA,
+          p_player_a_handle: pA.handle,
+          p_player_a_score: pA.score,
+          p_player_a_sectors: sectorsA,
+          p_player_b_id: uuidB,
+          p_player_b_handle: pB.handle,
+          p_player_b_score: pB.score,
+          p_player_b_sectors: sectorsB,
+          p_winner_id: winnerUuid,
+          p_duration_sec: durationSec,
+        }),
+      });
 
       if (resp.ok) {
-        const data = (await resp.json()) as {
+        const result = (await resp.json()) as {
           player_a_mmr_delta?: number;
           player_b_mmr_delta?: number;
         };
         state.mmrDeltas = {
-          A: data.player_a_mmr_delta ?? 0,
-          B: data.player_b_mmr_delta ?? 0,
+          A: result.player_a_mmr_delta ?? 0,
+          B: result.player_b_mmr_delta ?? 0,
         };
       } else {
         console.error(
           JSON.stringify({
             message: 'supabase_settlement_failed',
             status: resp.status,
-            roomCode: state.roomCode,
+            roomCode: ledgerCode,
           })
         );
       }
@@ -960,10 +1100,11 @@ export class MatchRoomDO extends DurableObject<Env> {
   }
 
   private async handleRematch(state: InternalRoomState): Promise<void> {
-    const newSeed = `${state.roomCode}-rematch-${crypto.randomUUID()}`;
-    const puzzle = generatePuzzle(newSeed, state.difficulty, { nexusCount: 6 });
+    state.roundNumber = (state.roundNumber ?? 1) + 1;
+    const seed = `${state.roomCode}-r${state.roundNumber}-${crypto.randomUUID()}`;
+    const puzzle = generatePuzzle(seed, state.difficulty, { nexusCount: 6 });
 
-    state.seed = newSeed;
+    state.seed = seed;
     state.givens = puzzle.givens;
     state.solution = puzzle.solution;
     state.board = [...puzzle.givens];
@@ -976,7 +1117,6 @@ export class MatchRoomDO extends DurableObject<Env> {
     state.winReason = undefined;
     state.mmrDeltas = undefined;
     state.settled = false;
-    state.roomCode = `${state.roomCode.split('-')[0]}-${crypto.randomUUID().slice(0, 3).toUpperCase()}`;
 
     for (const slot of ['A', 'B'] as const) {
       const p = state.players[slot];
@@ -996,53 +1136,62 @@ export class MatchRoomDO extends DurableObject<Env> {
 
     this.pushTelemetry(state, {
       kind: 'system',
-      headline: 'Rematch initiated — fresh puzzle seed generated!',
+      headline: `Round ${state.roundNumber} starting — new grid loaded!`,
     });
 
     await this.startCountdown(state);
     this.broadcastSnapshot(state);
   }
 
-  private pushTelemetry(
-    state: InternalRoomState,
-    item: Omit<TelemetryEvent, 'id' | 'timestamp'>
-  ): void {
+  private pushTelemetry(state: InternalRoomState, partial: Omit<TelemetryEvent, 'id' | 'timestamp'>): void {
     state.telemetryFeed = [
       {
         id: crypto.randomUUID(),
         timestamp: Date.now(),
-        ...item,
+        ...partial,
       },
-      ...state.telemetryFeed.slice(0, 14),
+      ...state.telemetryFeed.slice(0, 10),
     ];
   }
 
-  private sendTo(ws: WebSocket, payload: RoomToClientMessage): void {
+  private sendTo(ws: WebSocket, msg: RoomToClientMessage): void {
     try {
-      ws.send(JSON.stringify(payload));
+      ws.send(JSON.stringify(msg));
     } catch {
-      // Closed socket
+      // Ignore closed socket
     }
   }
 
-  private broadcast(payload: RoomToClientMessage): void {
-    const encoded = JSON.stringify(payload);
-    for (const ws of this.ctx.getWebSockets()) {
+  private broadcastExcept(excludeWs: WebSocket, msg: RoomToClientMessage): void {
+    const raw = JSON.stringify(msg);
+    for (const sock of this.ctx.getWebSockets()) {
+      if (sock === excludeWs) continue;
       try {
-        ws.send(encoded);
+        sock.send(raw);
       } catch {
-        // Ignore closed socket
+        // Ignore
+      }
+    }
+  }
+
+  private broadcast(msg: RoomToClientMessage): void {
+    const raw = JSON.stringify(msg);
+    for (const sock of this.ctx.getWebSockets()) {
+      try {
+        sock.send(raw);
+      } catch {
+        // Ignore
       }
     }
   }
 
   private broadcastSnapshot(state: InternalRoomState): void {
-    const snap = this.toPublicSnapshot(state);
-    for (const ws of this.ctx.getWebSockets()) {
-      const att = ws.deserializeAttachment() as WsAttachment | null;
-      this.sendTo(ws, {
+    const pub = this.toPublicSnapshot(state);
+    for (const sock of this.ctx.getWebSockets()) {
+      const att = sock.deserializeAttachment() as WsAttachment | null;
+      this.sendTo(sock, {
         type: 'snapshot',
-        snapshot: snap,
+        snapshot: pub,
         assignedSlot: att?.slot ?? 'spectator',
       });
     }

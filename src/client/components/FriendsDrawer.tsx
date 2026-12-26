@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
-import { Check, Copy, Edit3, Send, Swords, UserPlus, X } from 'lucide-react';
-import type {
-  FriendEntry,
-  OnlinePresenceUser,
-  PlayerProfile,
+import { Check, Copy, Edit3, Send, Swords, Trophy, UserPlus, X } from 'lucide-react';
+import {
+  getTabSessionKey,
+  type FriendEntry,
+  type OnlinePresenceUser,
+  type PlayerProfile,
 } from '../services/supabaseClient';
+import { ArcadeButton } from './ui/ArcadePrimitives';
 
 export interface FriendsDrawerProps {
   open: boolean;
@@ -16,7 +18,11 @@ export interface FriendsDrawerProps {
   onUpdateHandle: (nextHandle: string) => Promise<void>;
   onAddFriend: (codeOrHandle: string) => Promise<{ ok: boolean; message: string }>;
   onRespondFriend: (friendshipId: string, accept: boolean) => Promise<void>;
-  onChallengePlayer: (targetPlayerId: string, existingRoomCode?: string | null) => Promise<void>;
+  onChallengePlayer: (
+    targetPlayerId: string,
+    existingRoomCode?: string | null,
+    targetSessionKey?: string
+  ) => void;
 }
 
 export const FriendsDrawer: React.FC<FriendsDrawerProps> = ({
@@ -39,12 +45,13 @@ export const FriendsDrawer: React.FC<FriendsDrawerProps> = ({
 
   if (!open) return null;
 
-  const onlineMap = new Map(onlineUsers.map((u) => [u.playerId, u]));
+  const mySessionKey = getTabSessionKey();
+  const onlineByPlayer = new Map(onlineUsers.map((u) => [u.playerId, u]));
   const acceptedFriends = friends.filter((f) => f.status === 'accepted');
   const incomingRequests = friends.filter((f) => f.status === 'pending' && f.isIncoming);
   const otherOnlinePlayers = onlineUsers.filter(
     (u) =>
-      u.playerId !== profile.id &&
+      u.sessionKey !== mySessionKey &&
       !friends.some((f) => f.profile.id === u.playerId && f.status === 'accepted')
   );
 
@@ -52,25 +59,27 @@ export const FriendsDrawer: React.FC<FriendsDrawerProps> = ({
     <div className="drawer-backdrop" onClick={onClose}>
       <aside className="drawer-panel" onClick={(e) => e.stopPropagation()}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h2 style={{ fontSize: '1.2rem', fontWeight: 800 }}>Profile, Friends & Challenges</h2>
+          <h2 className="arcade-title" style={{ fontSize: '1.18rem', fontWeight: 800 }}>
+            Player Card & Squad
+          </h2>
           <button type="button" className="icon-btn" onClick={onClose}>
             <X size={16} />
           </button>
         </div>
 
-        {/* Player Identity Card */}
+        {/* Player Identity Shield Card */}
         <div
           style={{
             background: 'var(--surface-2)',
-            borderRadius: '14px',
-            padding: '0.9rem',
-            border: '1px solid var(--border-subtle)',
+            borderRadius: '16px',
+            padding: '0.95rem',
+            border: '1.5px solid var(--border-strong)',
             display: 'flex',
             flexDirection: 'column',
-            gap: '0.55rem',
+            gap: '0.6rem',
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
             {editingHandle ? (
               <form
                 onSubmit={async (e) => {
@@ -87,23 +96,39 @@ export const FriendsDrawer: React.FC<FriendsDrawerProps> = ({
                   maxLength={24}
                   style={{
                     flex: 1,
-                    padding: '0.35rem 0.55rem',
-                    borderRadius: '8px',
+                    padding: '0.4rem 0.6rem',
+                    borderRadius: '10px',
                     background: 'var(--surface-1)',
                     color: 'var(--text-primary)',
-                    border: '1px solid var(--accent-primary)',
+                    border: '1.5px solid var(--accent-primary)',
+                    fontWeight: 700,
                   }}
                 />
-                <button type="submit" className="primary-btn" style={{ padding: '0.35rem 0.7rem' }}>
+                <ArcadeButton type="submit" variant="cyan" size="sm">
                   Save
-                </button>
+                </ArcadeButton>
               </form>
             ) : (
               <>
-                <div>
-                  <div style={{ fontWeight: 800, fontSize: '1.05rem' }}>{profile.handle}</div>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                    {profile.rank_tier} • {profile.mmr} MMR
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                  <div className="player-avatar-orb" style={{ width: 38, height: 38 }}>
+                    {profile.handle.slice(0, 2).toUpperCase()}
+                  </div>
+                  <div>
+                    <div style={{ fontWeight: 800, fontSize: '1.02rem' }}>{profile.handle}</div>
+                    <div
+                      className="tabular-nums"
+                      style={{
+                        fontSize: '0.74rem',
+                        color: 'var(--accent-secondary)',
+                        fontWeight: 700,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '4px',
+                      }}
+                    >
+                      <Trophy size={11} /> {profile.rank_tier} • {profile.mmr} MMR
+                    </div>
                   </div>
                 </div>
                 <button
@@ -114,7 +139,7 @@ export const FriendsDrawer: React.FC<FriendsDrawerProps> = ({
                     setEditingHandle(true);
                   }}
                 >
-                  <Edit3 size={14} /> Rename
+                  <Edit3 size={14} /> Tag
                 </button>
               </>
             )}
@@ -126,12 +151,16 @@ export const FriendsDrawer: React.FC<FriendsDrawerProps> = ({
               justifyContent: 'space-between',
               alignItems: 'center',
               background: 'var(--surface-1)',
-              padding: '0.45rem 0.7rem',
-              borderRadius: '10px',
+              padding: '0.48rem 0.72rem',
+              borderRadius: '11px',
+              border: '1px solid var(--border-subtle)',
             }}
           >
             <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-              Friend Code: <strong className="tabular-nums" style={{ color: 'var(--text-primary)' }}>{profile.friend_code}</strong>
+              Squad ID:{' '}
+              <strong className="tabular-nums" style={{ color: 'var(--text-primary)' }}>
+                {profile.friend_code}
+              </strong>
             </span>
             <button
               type="button"
@@ -161,30 +190,31 @@ export const FriendsDrawer: React.FC<FriendsDrawerProps> = ({
         >
           <input
             type="text"
-            placeholder="Add by Friend Code (SD-...) or Handle"
+            placeholder="Add by Squad ID (SD-...) or Tag"
             value={friendInput}
             onChange={(e) => setFriendInput(e.target.value)}
             style={{
               flex: 1,
               padding: '0.55rem 0.75rem',
-              borderRadius: '10px',
+              borderRadius: '11px',
               background: 'var(--surface-2)',
-              border: '1px solid var(--border-subtle)',
+              border: '1.5px solid var(--border-subtle)',
               color: 'var(--text-primary)',
               fontSize: '0.84rem',
+              fontWeight: 600,
             }}
           />
-          <button type="submit" className="primary-btn" style={{ padding: '0.55rem 0.85rem' }}>
-            <UserPlus size={15} /> Add
-          </button>
+          <ArcadeButton type="submit" variant="cyan" size="sm">
+            <UserPlus size={14} /> Add
+          </ArcadeButton>
         </form>
 
         {feedback && (
           <div
             style={{
               fontSize: '0.8rem',
-              padding: '0.5rem 0.75rem',
-              borderRadius: '10px',
+              padding: '0.52rem 0.75rem',
+              borderRadius: '11px',
               background: 'var(--surface-2)',
               borderLeft: '3px solid var(--accent-primary)',
             }}
@@ -193,11 +223,11 @@ export const FriendsDrawer: React.FC<FriendsDrawerProps> = ({
           </div>
         )}
 
-        {/* Incoming Requests */}
+        {/* Incoming Friend Requests */}
         {incomingRequests.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
-            <h3 style={{ fontSize: '0.82rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--accent-secondary)' }}>
-              Incoming Friend Requests ({incomingRequests.length})
+            <h3 className="arcade-title" style={{ fontSize: '0.8rem', fontWeight: 800, color: 'var(--accent-secondary)' }}>
+              Squad Invites ({incomingRequests.length})
             </h3>
             {incomingRequests.map((req) => (
               <div
@@ -208,31 +238,31 @@ export const FriendsDrawer: React.FC<FriendsDrawerProps> = ({
                   alignItems: 'center',
                   background: 'var(--surface-2)',
                   padding: '0.55rem 0.75rem',
-                  borderRadius: '10px',
+                  borderRadius: '12px',
+                  border: '1px solid var(--border-subtle)',
                 }}
               >
                 <div>
-                  <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>{req.profile.handle}</div>
+                  <div style={{ fontWeight: 800, fontSize: '0.88rem' }}>{req.profile.handle}</div>
                   <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
                     {req.profile.rank_tier} • {req.profile.mmr} MMR
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: '0.35rem' }}>
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    style={{ padding: '0.32rem 0.65rem', fontSize: '0.75rem' }}
+                  <ArcadeButton
+                    variant="emerald"
+                    size="sm"
                     onClick={() => onRespondFriend(req.friendshipId, true)}
                   >
                     Accept
-                  </button>
+                  </ArcadeButton>
                   <button
                     type="button"
                     className="icon-btn"
-                    style={{ padding: '0.32rem 0.55rem', fontSize: '0.75rem' }}
+                    style={{ padding: '0.32rem 0.55rem', fontSize: '0.74rem' }}
                     onClick={() => onRespondFriend(req.friendshipId, false)}
                   >
-                    Decline
+                    Skip
                   </button>
                 </div>
               </div>
@@ -240,18 +270,18 @@ export const FriendsDrawer: React.FC<FriendsDrawerProps> = ({
           </div>
         )}
 
-        {/* Friends List with Live Online Status & Direct Challenge */}
+        {/* Squad Roster */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-          <h3 style={{ fontSize: '0.82rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--text-secondary)' }}>
+          <h3 className="arcade-title" style={{ fontSize: '0.8rem', fontWeight: 800, color: 'var(--text-secondary)' }}>
             Friends ({acceptedFriends.length})
           </h3>
           {acceptedFriends.length === 0 ? (
-            <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-              No friends added yet. Share your Friend Code or invite an online player below!
+            <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+              Share your Squad ID or challenge any live contender below!
             </div>
           ) : (
             acceptedFriends.map((f) => {
-              const live = onlineMap.get(f.profile.id);
+              const live = onlineByPlayer.get(f.profile.id);
               return (
                 <div
                   key={f.friendshipId}
@@ -261,94 +291,106 @@ export const FriendsDrawer: React.FC<FriendsDrawerProps> = ({
                     alignItems: 'center',
                     background: 'var(--surface-2)',
                     padding: '0.6rem 0.75rem',
-                    borderRadius: '11px',
+                    borderRadius: '12px',
+                    border: '1px solid var(--border-subtle)',
                   }}
                 >
                   <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                       <span
-                        style={{
-                          width: 8,
-                          height: 8,
-                          borderRadius: '50%',
-                          background: live ? 'var(--accent-success)' : 'var(--text-muted)',
-                        }}
+                        className={live ? 'online-pulse-dot' : undefined}
+                        style={
+                          live
+                            ? undefined
+                            : {
+                                width: 8,
+                                height: 8,
+                                borderRadius: '50%',
+                                background: 'var(--text-muted)',
+                                display: 'inline-block',
+                              }
+                        }
                       />
-                      <span style={{ fontWeight: 700, fontSize: '0.9rem' }}>{f.profile.handle}</span>
+                      <span style={{ fontWeight: 800, fontSize: '0.9rem' }}>{f.profile.handle}</span>
                     </div>
-                    <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
-                      {live ? `Online • ${live.activity}` : 'Offline'} • {f.profile.mmr} MMR
+                    <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
+                      {live ? `Live • ${live.activity}` : 'Offline'} • {f.profile.mmr} MMR
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    style={{ padding: '0.4rem 0.7rem', fontSize: '0.76rem' }}
-                    onClick={async () => {
-                      await onChallengePlayer(f.profile.id, activeRoomToInvite);
-                      setFeedback(`Direct challenge sent to ${f.profile.handle}!`);
+                  <ArcadeButton
+                    variant="gold"
+                    size="sm"
+                    onClick={() => {
+                      onChallengePlayer(f.profile.id, activeRoomToInvite, live?.sessionKey);
+                      setFeedback(`Challenge beamed to ${f.profile.handle}!`);
                     }}
                   >
-                    <Swords size={13} /> {activeRoomToInvite ? `Invite (${activeRoomToInvite})` : 'Challenge'}
-                  </button>
+                    <Swords size={13} /> {activeRoomToInvite ? `Invite (${activeRoomToInvite})` : 'Duel'}
+                  </ArcadeButton>
                 </div>
               );
             })
           )}
         </div>
 
-        {/* Live Lobby Discovery */}
+        {/* Live Lobby Discovery (supports multi-device AND multi-tab testing!) */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-          <h3 style={{ fontSize: '0.82rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--text-secondary)' }}>
-            Online in Lobby Now ({otherOnlinePlayers.length})
+          <h3 className="arcade-title" style={{ fontSize: '0.8rem', fontWeight: 800, color: 'var(--text-secondary)' }}>
+            Live in Arena Now ({otherOnlinePlayers.length})
           </h3>
           {otherOnlinePlayers.length === 0 ? (
             <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-              Open Sudoku Dominion in another browser profile or device to see live presence here!
+              Open Sudoku Arena on another device or tab to see live contenders here!
             </div>
           ) : (
             otherOnlinePlayers.map((u) => (
               <div
-                key={u.playerId}
+                key={u.sessionKey}
                 style={{
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
                   background: 'var(--surface-2)',
-                  padding: '0.55rem 0.75rem',
-                  borderRadius: '11px',
+                  padding: '0.58rem 0.75rem',
+                  borderRadius: '12px',
+                  border: '1px solid var(--border-subtle)',
                 }}
               >
                 <div>
-                  <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>{u.handle}</div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                    <span className="online-pulse-dot" />
+                    <span style={{ fontWeight: 800, fontSize: '0.88rem' }}>{u.handle}</span>
+                  </div>
                   <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
                     {u.activity} • {u.mmr} MMR
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: '0.35rem' }}>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    style={{ padding: '0.32rem 0.55rem', fontSize: '0.73rem' }}
-                    onClick={async () => {
-                      const res = await onAddFriend(u.friendCode);
-                      setFeedback(res.message);
+                  {u.playerId !== profile.id && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      style={{ padding: '0.32rem 0.55rem', fontSize: '0.73rem' }}
+                      onClick={async () => {
+                        const res = await onAddFriend(u.friendCode);
+                        setFeedback(res.message);
+                      }}
+                      title="Send Squad Invite"
+                    >
+                      <UserPlus size={13} />
+                    </button>
+                  )}
+                  <ArcadeButton
+                    variant="emerald"
+                    size="sm"
+                    onClick={() => {
+                      onChallengePlayer(u.playerId, activeRoomToInvite, u.sessionKey);
+                      setFeedback(`Challenge beamed to ${u.handle}!`);
                     }}
                   >
-                    <UserPlus size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary-btn"
-                    style={{ padding: '0.32rem 0.65rem', fontSize: '0.73rem' }}
-                    onClick={async () => {
-                      await onChallengePlayer(u.playerId, activeRoomToInvite);
-                      setFeedback(`Challenge sent to ${u.handle}!`);
-                    }}
-                  >
-                    <Send size={12} /> Challenge
-                  </button>
+                    <Send size={12} /> Duel
+                  </ArcadeButton>
                 </div>
               </div>
             ))

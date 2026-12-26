@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Swords } from 'lucide-react';
 import { getCampaignLevel } from '../shared/campaignData';
 import type { CampaignLevelDef, CardId, Difficulty, SkinId } from '../shared/types';
@@ -6,6 +6,7 @@ import { soundEngine } from './audio/soundEngine';
 import {
   fetchCampaignProgress,
   fetchFriendsList,
+  getInitialProfileSync,
   loadLocalCampaignMap,
   loadOrInitProfile,
   recordCampaignCompletion,
@@ -22,7 +23,10 @@ import {
   type OnlinePresenceUser,
   type PlayerProfile,
 } from './services/supabaseClient';
-import { createMultiplayerRoom } from './services/multiplayerSocket';
+import {
+  createMultiplayerRoomInstant,
+  type RoomLaunchSpec,
+} from './services/multiplayerSocket';
 import { TopNav, type AppScreen } from './components/TopNav';
 import { HomeHub } from './components/HomeHub';
 import { ClassicView } from './components/ClassicView';
@@ -30,26 +34,48 @@ import { CampaignMapView } from './components/CampaignMapView';
 import { SoloGameView, type SoloGameConfig } from './components/SoloGameView';
 import { MultiplayerHub } from './components/MultiplayerHub';
 import { MultiplayerMatchView } from './components/MultiplayerMatchView';
+import { DeckArmoryView } from './components/DeckArmoryView';
 import { FriendsDrawer } from './components/FriendsDrawer';
+import { ArcadeButton, ArenaBackdrop } from './components/ui/ArcadePrimitives';
 
 export const App: React.FC = () => {
-  const [screen, setScreen] = useState<AppScreen>('hub');
-  const [skin, setSkin] = useState<SkinId>('obsidian');
+  // 0ms synchronous Frame-1 boot — zero blank screen wait!
+  const [profile, setProfile] = useState<PlayerProfile>(() => {
+    const p = getInitialProfileSync();
+    if (typeof document !== 'undefined') {
+      document.documentElement.setAttribute('data-skin', p.selected_skin || 'obsidian');
+    }
+    soundEngine.setSkin(p.selected_skin || 'obsidian');
+    return p;
+  });
+
+  const [skin, setSkin] = useState<SkinId>(() => profile.selected_skin || 'obsidian');
   const [muted, setMuted] = useState<boolean>(() => soundEngine.isMuted());
 
-  const [profile, setProfile] = useState<PlayerProfile | null>(null);
+  const [activeRoomSpec, setActiveRoomSpec] = useState<RoomLaunchSpec | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    const roomParam = params.get('room');
+    if (roomParam && /^[A-Za-z0-9_-]{3,16}$/.test(roomParam)) {
+      window.history.replaceState({}, '', window.location.pathname);
+      return { roomCode: roomParam.toUpperCase() };
+    }
+    return null;
+  });
+
+  const [screen, setScreen] = useState<AppScreen>(() =>
+    activeRoomSpec ? 'duel_room' : 'hub'
+  );
+
   const [campaignMap, setCampaignMap] = useState<Record<number, CampaignLevelRecord>>(() =>
     loadLocalCampaignMap()
   );
 
   const [soloConfig, setSoloConfig] = useState<SoloGameConfig | null>(null);
   const [soloReturnScreen, setSoloReturnScreen] = useState<'hub' | 'classic' | 'campaign'>('hub');
-
   const [mpDefaultTab, setMpDefaultTab] = useState<'casual' | 'ranked' | 'private'>('casual');
-  const [activeRoomCode, setActiveRoomCode] = useState<string | null>(null);
-  const [autoBotOnJoin, setAutoBotOnJoin] = useState<boolean>(false);
 
-  // Social & Realtime Presence
+  // Social & Live Edge Lobby Presence
   const [friendsOpen, setFriendsOpen] = useState<boolean>(false);
   const [inviteContextRoom, setInviteContextRoom] = useState<string | null>(null);
   const [onlineUsers, setOnlineUsers] = useState<OnlinePresenceUser[]>([]);
@@ -64,28 +90,24 @@ export const App: React.FC = () => {
     soundEngine.setSkin(nextSkin);
   }, []);
 
-  // Boot profile, campaign progress, and ?room=CODE deep-link
+  // Background Cloud Profile, Saga Progress & Friends Hydration (never blocks UI!)
   useEffect(() => {
     let mounted = true;
     (async () => {
       const p = await loadOrInitProfile();
       if (!mounted) return;
       setProfile(p);
-      applyTheme(p.selected_skin || 'obsidian');
-
-      const camp = await fetchCampaignProgress(p.id);
-      if (mounted) setCampaignMap(camp);
-
-      const fl = await fetchFriendsList(p.id);
-      if (mounted) setFriends(fl);
-
-      const params = new URLSearchParams(window.location.search);
-      const roomParam = params.get('room');
-      if (roomParam && /^[A-Za-z0-9_-]{3,16}$/.test(roomParam)) {
-        setActiveRoomCode(roomParam.toUpperCase());
-        setScreen('duel_room');
-        window.history.replaceState({}, '', window.location.pathname);
+      if (screen !== 'solo_play') {
+        applyTheme(p.selected_skin || 'obsidian');
       }
+
+      const [camp, fl] = await Promise.all([
+        fetchCampaignProgress(p.id),
+        fetchFriendsList(p.id),
+      ]);
+      if (!mounted) return;
+      setCampaignMap(camp);
+      setFriends(fl);
     })();
 
     return () => {
@@ -93,13 +115,12 @@ export const App: React.FC = () => {
     };
   }, [applyTheme]);
 
-  // Subscribe to Supabase Realtime Presence & Invites once profile is loaded
+  // Connect immediately on Frame 1 to Edge Lobby Presence & Instant Challenge Socket!
   useEffect(() => {
-    if (!profile) return;
     socialSubRef.current?.cleanup();
     socialSubRef.current = subscribeLobbySocial({
       profile,
-      activity: 'In Hub',
+      activity: 'In Lobby',
       onOnlineUsers: setOnlineUsers,
       onIncomingInvite: (inv) => {
         setIncomingInvite(inv);
@@ -112,33 +133,36 @@ export const App: React.FC = () => {
     return () => {
       socialSubRef.current?.cleanup();
     };
-  }, [profile?.id, profile?.handle]);
+  }, [profile.id, profile.handle]);
 
-  // Broadcast live activity label to online friends
+  // Broadcast live activity status to online friends & contenders
   useEffect(() => {
-    let label = 'In Hub';
-    if (screen === 'classic') label = 'Browsing Classic';
-    else if (screen === 'campaign') label = 'Campaign Atlas';
+    let label = 'In Lobby';
+    if (screen === 'classic') label = 'Solo Menu';
+    else if (screen === 'campaign') label = 'Saga World Map';
+    else if (screen === 'armory') label = 'Deck Armory';
     else if (screen === 'solo_play') {
       label = soloConfig?.campaignLevel
-        ? `Campaign Lv.${soloConfig.campaignLevel.levelNumber}`
-        : `Classic (${soloConfig?.difficulty ?? 'medium'})`;
-    } else if (screen === 'multiplayer') label = 'Multiplayer Lobby';
-    else if (screen === 'duel_room') label = `In Duel (${activeRoomCode})`;
+        ? `Saga Lv.${soloConfig.campaignLevel.levelNumber}`
+        : `Solo (${soloConfig?.difficulty ?? 'medium'})`;
+    } else if (screen === 'multiplayer') label = 'PvP Arena';
+    else if (screen === 'duel_room') label = `Battling (${activeRoomSpec?.roomCode ?? ''})`;
 
     socialSubRef.current?.updateActivity(label);
-  }, [screen, soloConfig, activeRoomCode]);
+  }, [screen, soloConfig, activeRoomSpec]);
+
+  const totalStars = useMemo(() => {
+    const localSum = Object.values(campaignMap).reduce((acc, r) => acc + (r.stars || 0), 0);
+    return Math.max(localSum, profile.campaign_stars || 0);
+  }, [campaignMap, profile.campaign_stars]);
 
   const handleManualSkinChange = async (nextSkin: SkinId) => {
     applyTheme(nextSkin);
-    if (profile) {
-      const updated = await updatePlayerPreferences(profile, { selected_skin: nextSkin });
-      setProfile(updated);
-    }
+    const updated = await updatePlayerPreferences(profile, { selected_skin: nextSkin });
+    setProfile(updated);
   };
 
   const handleUpdateDeck = async (nextDeck: CardId[]) => {
-    if (!profile) return;
     const updated = await updatePlayerPreferences(profile, { equipped_cards: nextDeck });
     setProfile(updated);
   };
@@ -150,13 +174,13 @@ export const App: React.FC = () => {
       mode: 'classic',
       difficulty,
       seed,
-      label: customLabel ?? `Classic Sudoku — ${difficulty.replace('_', ' ').toUpperCase()}`,
+      label: customLabel ?? `Solo Sudoku — ${difficulty.replace('_', ' ').toUpperCase()}`,
     });
     setScreen('solo_play');
   };
 
   const launchCampaignLevel = (lvl: CampaignLevelDef) => {
-    applyTheme(lvl.biome); // Automatically immerse player in the chapter's Biome visual & audio theme!
+    applyTheme(lvl.biome);
     setSoloReturnScreen('campaign');
     setSoloConfig({
       mode: 'campaign',
@@ -168,42 +192,65 @@ export const App: React.FC = () => {
     setScreen('solo_play');
   };
 
-  const handleEnterRoom = (roomCode: string, autoBot = false) => {
-    setActiveRoomCode(roomCode);
-    setAutoBotOnJoin(autoBot);
+  const handleEnterRoom = (spec: RoomLaunchSpec) => {
+    setActiveRoomSpec(spec);
     setScreen('duel_room');
   };
 
-  const handleChallengePlayer = async (
-    targetPlayerId: string,
-    existingRoomCode?: string | null
-  ) => {
-    let roomCode = existingRoomCode;
-    if (!roomCode) {
-      const created = await createMultiplayerRoom({
-        queueType: 'private',
-        rulesMode: 'dominion',
-        difficulty: 'medium',
-        cardsEnabled: true,
-      });
-      roomCode = created.roomCode;
-    }
-    await sendDirectMatchInvite({
-      toPlayerId: targetPlayerId,
-      roomCode,
-      mode: 'dominion',
+  const handleInstantCreateRoom = (autoBot = false) => {
+    const spec = createMultiplayerRoomInstant({
+      queueType: 'private',
+      rulesMode: 'dominion',
       difficulty: 'medium',
+      cardsEnabled: true,
     });
+    handleEnterRoom({ ...spec, autoBot });
+  };
+
+  /**
+   * 0ms Instant Challenge: generates room code client-side, beams invite over open Edge WebSocket,
+   * and immediately places challenger inside the arena room!
+   */
+  const handleChallengePlayer = (
+    targetPlayerId: string,
+    existingRoomCode?: string | null,
+    targetSessionKey?: string
+  ) => {
+    const spec: RoomLaunchSpec = existingRoomCode
+      ? {
+          roomCode: existingRoomCode,
+          queueType: 'private',
+          rulesMode: 'dominion',
+          difficulty: 'medium',
+          cardsEnabled: true,
+        }
+      : createMultiplayerRoomInstant({
+          queueType: 'private',
+          rulesMode: 'dominion',
+          difficulty: 'medium',
+          cardsEnabled: true,
+        });
+
+    sendDirectMatchInvite({
+      toPlayerId: targetPlayerId,
+      toSessionKey: targetSessionKey,
+      roomCode: spec.roomCode,
+      mode: spec.rulesMode ?? 'dominion',
+      difficulty: spec.difficulty ?? 'medium',
+    });
+
     setFriendsOpen(false);
-    handleEnterRoom(roomCode, false);
+    handleEnterRoom(spec);
   };
 
   return (
     <div className="app-shell">
+      <ArenaBackdrop skin={skin} />
+
       <TopNav
         screen={screen}
         onNavigate={(dest) => {
-          if (profile && dest === 'hub') applyTheme(profile.selected_skin);
+          if (dest !== 'solo_play') applyTheme(profile.selected_skin);
           setScreen(dest);
         }}
         skin={skin}
@@ -211,29 +258,34 @@ export const App: React.FC = () => {
         muted={muted}
         onToggleMute={() => setMuted(soundEngine.toggleMute())}
         profile={profile}
+        totalStars={totalStars}
         onlineCount={Math.max(1, onlineUsers.length)}
         pendingRequestsCount={friends.filter((f) => f.status === 'pending' && f.isIncoming).length}
         onOpenFriends={() => {
-          setInviteContextRoom(screen === 'duel_room' ? activeRoomCode : null);
+          setInviteContextRoom(screen === 'duel_room' ? activeRoomSpec?.roomCode ?? null : null);
           setFriendsOpen(true);
         }}
       />
 
       <main className="main-container">
-        {screen === 'hub' && profile && (
+        {screen === 'hub' && (
           <HomeHub
             profile={profile}
             campaignMap={campaignMap}
+            onlineUsers={onlineUsers}
             skin={skin}
             onChangeSkin={handleManualSkinChange}
-            onUpdateDeck={handleUpdateDeck}
-            onStartClassic={(diff) => startClassic(diff)}
+            onStartClassic={startClassic}
             onOpenCampaign={() => setScreen('campaign')}
             onPlayCampaignLevel={(lvlNum) => launchCampaignLevel(getCampaignLevel(lvlNum))}
             onOpenMultiplayer={(tab = 'casual') => {
               setMpDefaultTab(tab);
               setScreen('multiplayer');
             }}
+            onInstantCreateRoom={handleInstantCreateRoom}
+            onInstantJoinCode={(code) => handleEnterRoom({ roomCode: code })}
+            onInstantChallenge={(u) => handleChallengePlayer(u.playerId, null, u.sessionKey)}
+            onOpenArmory={() => setScreen('armory')}
           />
         )}
 
@@ -242,17 +294,26 @@ export const App: React.FC = () => {
         {screen === 'campaign' && (
           <CampaignMapView
             campaignMap={campaignMap}
-            highestUnlocked={profile?.highest_level ?? 1}
+            highestUnlocked={profile.highest_level || 1}
             onSelectLevel={launchCampaignLevel}
+          />
+        )}
+
+        {screen === 'armory' && (
+          <DeckArmoryView
+            profile={profile}
+            skin={skin}
+            onChangeSkin={handleManualSkinChange}
+            onUpdateDeck={handleUpdateDeck}
           />
         )}
 
         {screen === 'solo_play' && soloConfig && (
           <SoloGameView
             config={soloConfig}
-            equippedCards={profile?.equipped_cards ?? ['sovereign_surge', 'logic_lens', 'aegis_ward']}
+            equippedCards={profile.equipped_cards}
             onBack={() => {
-              if (profile) applyTheme(profile.selected_skin);
+              applyTheme(profile.selected_skin);
               setScreen(soloReturnScreen);
             }}
             onCampaignComplete={async (res) => {
@@ -264,25 +325,27 @@ export const App: React.FC = () => {
           />
         )}
 
-        {screen === 'multiplayer' && profile && (
+        {screen === 'multiplayer' && (
           <MultiplayerHub
             profile={profile}
+            onlineUsers={onlineUsers}
             defaultTab={mpDefaultTab}
             onEnterRoom={handleEnterRoom}
+            onInstantChallenge={(u) => handleChallengePlayer(u.playerId, null, u.sessionKey)}
             onOpenFriends={() => {
               setInviteContextRoom(null);
               setFriendsOpen(true);
             }}
+            onOpenArmory={() => setScreen('armory')}
           />
         )}
 
-        {screen === 'duel_room' && profile && activeRoomCode && (
+        {screen === 'duel_room' && activeRoomSpec && (
           <MultiplayerMatchView
-            roomCode={activeRoomCode}
-            autoSpawnBot={autoBotOnJoin}
+            launchSpec={activeRoomSpec}
             profile={profile}
             onExit={() => {
-              setActiveRoomCode(null);
+              setActiveRoomSpec(null);
               setScreen('multiplayer');
             }}
             onOpenFriendsToInvite={(code) => {
@@ -297,69 +360,74 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {profile && (
-        <FriendsDrawer
-          open={friendsOpen}
-          onClose={() => setFriendsOpen(false)}
-          profile={profile}
-          onlineUsers={onlineUsers}
-          friends={friends}
-          activeRoomToInvite={inviteContextRoom}
-          onUpdateHandle={async (nextHandle) => {
-            const updated = await updatePlayerPreferences(profile, { handle: nextHandle });
-            setProfile(updated);
-          }}
-          onAddFriend={async (query) => {
-            const res = await sendFriendRequest(query);
-            const fl = await fetchFriendsList(profile.id);
-            setFriends(fl);
-            return res;
-          }}
-          onRespondFriend={async (friendshipId, accept) => {
-            await respondToFriendRequest(friendshipId, accept);
-            const fl = await fetchFriendsList(profile.id);
-            setFriends(fl);
-          }}
-          onChallengePlayer={handleChallengePlayer}
-        />
-      )}
+      <FriendsDrawer
+        open={friendsOpen}
+        onClose={() => setFriendsOpen(false)}
+        profile={profile}
+        onlineUsers={onlineUsers}
+        friends={friends}
+        activeRoomToInvite={inviteContextRoom}
+        onUpdateHandle={async (nextHandle) => {
+          const updated = await updatePlayerPreferences(profile, { handle: nextHandle });
+          setProfile(updated);
+        }}
+        onAddFriend={async (query) => {
+          const res = await sendFriendRequest(query);
+          const fl = await fetchFriendsList(profile.id);
+          setFriends(fl);
+          return res;
+        }}
+        onRespondFriend={async (friendshipId, accept) => {
+          await respondToFriendRequest(friendshipId, accept);
+          const fl = await fetchFriendsList(profile.id);
+          setFriends(fl);
+        }}
+        onChallengePlayer={handleChallengePlayer}
+      />
 
-      {/* Global Incoming Friend Challenge Toast */}
+      {/* Instant Live Duel Challenge Toast */}
       {incomingInvite && (
-        <div className="invite-toast" role="alertdialog" aria-label="Incoming Match Challenge">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 800 }}>
+        <div className="invite-toast" role="alertdialog" aria-label="Incoming Duel Challenge">
+          <div className="arcade-title" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 800, fontSize: '1.05rem' }}>
             <Swords size={18} color="var(--accent-primary)" />
-            <span>Duel Challenge from {incomingInvite.from_handle}!</span>
+            <span>{incomingInvite.from_handle} Challenges You!</span>
           </div>
-          <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', margin: '0.4rem 0 0.8rem' }}>
-            Room <strong className="tabular-nums">{incomingInvite.room_code}</strong> •{' '}
+          <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', margin: '0.4rem 0 0.85rem' }}>
+            Room PIN <strong className="tabular-nums" style={{ color: 'var(--text-primary)' }}>{incomingInvite.room_code}</strong> •{' '}
             {incomingInvite.mode.toUpperCase()} ({incomingInvite.difficulty})
           </p>
           <div style={{ display: 'flex', gap: '0.5rem' }}>
-            <button
-              type="button"
-              className="primary-btn"
-              style={{ flex: 1, padding: '0.48rem' }}
-              onClick={async () => {
-                const code = incomingInvite.room_code;
-                await respondToMatchInvite(incomingInvite.id, 'accepted');
+            <ArcadeButton
+              variant="gold"
+              size="sm"
+              shimmer
+              style={{ flex: 1 }}
+              onClick={() => {
+                const inv = incomingInvite;
                 setIncomingInvite(null);
-                handleEnterRoom(code, false);
+                respondToMatchInvite(inv.id, 'accepted');
+                handleEnterRoom({
+                  roomCode: inv.room_code,
+                  queueType: 'private',
+                  rulesMode: inv.mode,
+                  difficulty: inv.difficulty,
+                  cardsEnabled: true,
+                });
               }}
             >
               Accept Duel
-            </button>
-            <button
-              type="button"
-              className="secondary-btn"
-              style={{ padding: '0.48rem 0.75rem' }}
-              onClick={async () => {
-                await respondToMatchInvite(incomingInvite.id, 'declined');
+            </ArcadeButton>
+            <ArcadeButton
+              variant="neutral"
+              size="sm"
+              onClick={() => {
+                const inv = incomingInvite;
                 setIncomingInvite(null);
+                respondToMatchInvite(inv.id, 'declined');
               }}
             >
               Decline
-            </button>
+            </ArcadeButton>
           </div>
         </div>
       )}

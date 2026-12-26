@@ -1,22 +1,23 @@
 {
-  "name": "sudoku-dominion",
+  "name": "sudoku",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
-  "description": "Sudoku Dominion — Tactical real-time multiplayer & 100-level campaign Sudoku web game on Cloudflare Workers, Durable Objects, and Supabase.",
+  "description": "SUDOKU ARENA — Real-time multiplayer 9x9 battles, Tactical Cards, and 100-level Saga on React 19, Framer Motion, Cloudflare Durable Objects, and Supabase.",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "cf-typegen": "wrangler types",
+    "generate:sfx": "node scripts/generate-elevenlabs-sfx.mjs",
     "deploy": "npm run build && wrangler deploy",
     "test": "vitest run"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.49.1",
     "canvas-confetti": "^1.9.3",
+    "framer-motion": "^12.38.0",
     "lucide-react": "^0.475.0",
-    "preact": "^11.3.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

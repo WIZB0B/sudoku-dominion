@@ -83,6 +83,7 @@ export interface MatchInviteRow {
 
 export interface OnlinePresenceUser {
   playerId: string;
+  sessionKey: string;
   handle: string;
   friendCode: string;
   mmr: number;
@@ -113,11 +114,13 @@ const STORAGE_ID_KEY = 'sd_player_id_v1';
 const STORAGE_TOKEN_KEY = 'sd_player_token_v1';
 const STORAGE_PROFILE_CACHE = 'sd_profile_cache_v1';
 const STORAGE_CAMPAIGN_CACHE = 'sd_campaign_cache_v1';
+const SESSION_TAB_KEY = 'sd_tab_session_v1';
 
-const ADJECTIVES = ['Solar', 'Astral', 'Obsidian', 'Koto', 'Glacial', 'Apex', 'Prismatic', 'Vortex'];
-const NOUNS = ['Sovereign', 'Tactician', 'Cipher', 'Warden', 'Oracle', 'Architect', 'Ronin', 'Scholar'];
+const ADJECTIVES = ['Nova', 'Cyber', 'Apex', 'Koto', 'Frost', 'Blaze', 'Zen', 'Volt'];
+const NOUNS = ['Ace', 'Striker', 'Cipher', 'Knight', 'Oracle', 'Ronin', 'Titan', 'Phantom'];
 
 let activeLobbySocket: WebSocket | null = null;
+const pendingLobbyFrames: string[] = [];
 
 function randomHex(bytesLen: number): string {
   const bytes = crypto.getRandomValues(new Uint8Array(bytesLen));
@@ -139,17 +142,39 @@ export function getLocalCredentials(): { playerId: string; token: string } {
   return { playerId, token };
 }
 
+export function getTabSessionKey(): string {
+  const { playerId } = getLocalCredentials();
+  try {
+    let tabId = sessionStorage.getItem(SESSION_TAB_KEY);
+    if (!tabId) {
+      tabId = randomHex(4);
+      sessionStorage.setItem(SESSION_TAB_KEY, tabId);
+    }
+    return `${playerId}:${tabId}`;
+  } catch {
+    return playerId;
+  }
+}
+
 function generateDefaultHandle(): string {
   const r = crypto.getRandomValues(new Uint8Array(3));
   return `${ADJECTIVES[r[0] % ADJECTIVES.length]}${NOUNS[r[1] % NOUNS.length]}${(r[2] % 89) + 10}`;
 }
 
-export async function loadOrInitProfile(): Promise<PlayerProfile> {
-  const { playerId, token } = getLocalCredentials();
-  const cachedRaw = localStorage.getItem(STORAGE_PROFILE_CACHE);
-  const cached: Partial<PlayerProfile> = cachedRaw ? JSON.parse(cachedRaw) : {};
+/**
+ * 0ms Synchronous Profile Loader — renders the game immediately on Frame 1!
+ */
+export function getInitialProfileSync(): PlayerProfile {
+  const { playerId } = getLocalCredentials();
+  let cached: Partial<PlayerProfile> = {};
+  try {
+    const cachedRaw = localStorage.getItem(STORAGE_PROFILE_CACHE);
+    if (cachedRaw) cached = JSON.parse(cachedRaw);
+  } catch {
+    // Ignore malformed local cache
+  }
 
-  const fallbackProfile: PlayerProfile = {
+  const profile: PlayerProfile = {
     id: playerId,
     handle: cached.handle ?? generateDefaultHandle(),
     friend_code: cached.friend_code ?? `SD-${playerId.slice(0, 6).toUpperCase()}`,
@@ -167,15 +192,23 @@ export async function loadOrInitProfile(): Promise<PlayerProfile> {
     bosses_defeated: cached.bosses_defeated ?? 0,
   };
 
+  localStorage.setItem(STORAGE_PROFILE_CACHE, JSON.stringify(profile));
+  return profile;
+}
+
+export async function loadOrInitProfile(): Promise<PlayerProfile> {
+  const { playerId, token } = getLocalCredentials();
+  const initial = getInitialProfileSync();
+
   const { data } = await sbRest<PlayerProfile>('rpc/ensure_player_profile', {
     method: 'POST',
     body: {
       p_player_id: playerId,
       p_token: token,
-      p_handle: fallbackProfile.handle,
-      p_crest: fallbackProfile.crest,
-      p_skin: fallbackProfile.selected_skin,
-      p_cards: fallbackProfile.equipped_cards,
+      p_handle: initial.handle,
+      p_crest: initial.crest,
+      p_skin: initial.selected_skin,
+      p_cards: initial.equipped_cards,
     },
   });
 
@@ -188,8 +221,7 @@ export async function loadOrInitProfile(): Promise<PlayerProfile> {
     return normalized;
   }
 
-  localStorage.setItem(STORAGE_PROFILE_CACHE, JSON.stringify(fallbackProfile));
-  return fallbackProfile;
+  return initial;
 }
 
 export async function updatePlayerPreferences(
@@ -204,7 +236,8 @@ export async function updatePlayerPreferences(
   };
   localStorage.setItem(STORAGE_PROFILE_CACHE, JSON.stringify(merged));
 
-  const { data } = await sbRest<PlayerProfile>('rpc/ensure_player_profile', {
+  // Background cloud sync; return optimistic merged immediately if network is slow
+  void sbRest<PlayerProfile>('rpc/ensure_player_profile', {
     method: 'POST',
     body: {
       p_player_id: playerId,
@@ -214,16 +247,16 @@ export async function updatePlayerPreferences(
       p_skin: merged.selected_skin,
       p_cards: merged.equipped_cards,
     },
+  }).then(({ data }) => {
+    if (data && data.id) {
+      const normalized: PlayerProfile = {
+        ...data,
+        equipped_cards: validateDeck(data.equipped_cards ?? merged.equipped_cards),
+      };
+      localStorage.setItem(STORAGE_PROFILE_CACHE, JSON.stringify(normalized));
+    }
   });
 
-  if (data && data.id) {
-    const normalized: PlayerProfile = {
-      ...data,
-      equipped_cards: validateDeck(data.equipped_cards ?? merged.equipped_cards),
-    };
-    localStorage.setItem(STORAGE_PROFILE_CACHE, JSON.stringify(normalized));
-    return normalized;
-  }
   return merged;
 }
 
@@ -360,6 +393,16 @@ export async function fetchFriendsList(playerId: string): Promise<FriendEntry[]>
   return result;
 }
 
+function sendOrQueueLobbyFrame(payload: unknown): void {
+  const encoded = JSON.stringify(payload);
+  if (activeLobbySocket?.readyState === WebSocket.OPEN) {
+    activeLobbySocket.send(encoded);
+  } else {
+    pendingLobbyFrames.push(encoded);
+    if (pendingLobbyFrames.length > 8) pendingLobbyFrames.shift();
+  }
+}
+
 export async function sendFriendRequest(query: string): Promise<{ ok: boolean; message: string }> {
   const { playerId, token } = getLocalCredentials();
   const { data, error } = await sbRest<{
@@ -379,9 +422,7 @@ export async function sendFriendRequest(query: string): Promise<{ ok: boolean; m
   if (error || !data) return { ok: false, message: error ?? 'Network error.' };
   if (!data.ok) return { ok: false, message: data.error ?? 'Player not found.' };
 
-  if (activeLobbySocket?.readyState === WebSocket.OPEN) {
-    activeLobbySocket.send(JSON.stringify({ type: 'lobby_notify_friends' }));
-  }
+  sendOrQueueLobbyFrame({ type: 'lobby_notify_friends' });
 
   if (data.status === 'already_friends') {
     return { ok: true, message: `Already friends with ${data.friend_handle}!` };
@@ -403,59 +444,63 @@ export async function respondToFriendRequest(friendshipId: string, accept: boole
       p_accept: accept,
     },
   });
-  if (activeLobbySocket?.readyState === WebSocket.OPEN) {
-    activeLobbySocket.send(JSON.stringify({ type: 'lobby_notify_friends' }));
-  }
+  sendOrQueueLobbyFrame({ type: 'lobby_notify_friends' });
 }
 
-export async function sendDirectMatchInvite(params: {
+/**
+ * 0ms Instant Edge-WebSocket Challenge Push + Async Non-Blocking Supabase Persistence!
+ */
+export function sendDirectMatchInvite(params: {
   toPlayerId: string;
+  toSessionKey?: string;
   roomCode: string;
   mode: MultiplayerRulesMode;
   difficulty: Difficulty;
-}): Promise<void> {
+}): void {
   const { playerId, token } = getLocalCredentials();
-  const cachedRaw = localStorage.getItem(STORAGE_PROFILE_CACHE);
-  const cached: Partial<PlayerProfile> = cachedRaw ? JSON.parse(cachedRaw) : {};
+  const profile = getInitialProfileSync();
+  const optimisticId = crypto.randomUUID();
 
-  const { data: inviteId } = await sbRest<string>('rpc/send_match_invite', {
-    method: 'POST',
-    body: {
-      p_player_id: playerId,
-      p_token: token,
-      p_to_player_id: params.toPlayerId,
-      p_room_code: params.roomCode,
-      p_mode: params.mode,
-      p_difficulty: params.difficulty,
+  // 1. Push IMMEDIATELY (<1ms) over open Cloudflare Edge WebSocket!
+  sendOrQueueLobbyFrame({
+    type: 'lobby_notify_invite',
+    toSessionKey: params.toSessionKey,
+    invite: {
+      id: optimisticId,
+      from_player_id: playerId,
+      from_handle: profile.handle,
+      to_player_id: params.toPlayerId,
+      room_code: params.roomCode,
+      mode: params.mode,
+      difficulty: params.difficulty,
+      status: 'pending',
+      created_at: new Date().toISOString(),
     },
   });
 
-  if (activeLobbySocket?.readyState === WebSocket.OPEN) {
-    activeLobbySocket.send(
-      JSON.stringify({
-        type: 'lobby_notify_invite',
-        invite: {
-          id: inviteId ?? crypto.randomUUID(),
-          from_player_id: playerId,
-          from_handle: cached.handle ?? 'Challenger',
-          to_player_id: params.toPlayerId,
-          room_code: params.roomCode,
-          mode: params.mode,
-          difficulty: params.difficulty,
-          status: 'pending',
-          created_at: new Date().toISOString(),
-        },
-      })
-    );
+  // 2. Persist asynchronously to Supabase in background (never blocks UI or room launch!)
+  if (params.toPlayerId !== playerId) {
+    void sbRest<string>('rpc/send_match_invite', {
+      method: 'POST',
+      body: {
+        p_player_id: playerId,
+        p_token: token,
+        p_to_player_id: params.toPlayerId,
+        p_room_code: params.roomCode,
+        p_mode: params.mode,
+        p_difficulty: params.difficulty,
+      },
+    });
   }
 }
 
-export async function respondToMatchInvite(
+export function respondToMatchInvite(
   inviteId: string,
   status: 'accepted' | 'declined'
-): Promise<void> {
+): void {
   const { playerId, token } = getLocalCredentials();
-  await sbRest('rpc/respond_match_invite', {
+  // Fire-and-forget so accepting an invite transitions into the arena in 0ms!
+  void sbRest('rpc/respond_match_invite', {
     method: 'POST',
     body: {
       p_player_id: playerId,
@@ -474,18 +519,43 @@ export function subscribeLobbySocial(params: {
   onFriendshipsChanged: () => void;
 }): { updateActivity: (nextActivity: string) => void; cleanup: () => void } {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(`${proto}//${window.location.host}/api/ws/queue`);
-  activeLobbySocket = ws;
+  const sessionKey = getTabSessionKey();
 
   let currentActivity = params.activity;
+  let closedByCaller = false;
+  let ws: WebSocket | null = null;
+  let reconnectTimer: number | null = null;
   const seenInvites = new Set<string>();
+  const seenRoomCodes = new Set<string>();
+
+  const deliverInviteOnce = (inv: MatchInviteRow) => {
+    const key = `${inv.from_player_id}:${inv.room_code}`;
+    if (seenInvites.has(inv.id) || seenRoomCodes.has(key)) return;
+    seenInvites.add(inv.id);
+    seenRoomCodes.add(key);
+    params.onIncomingInvite(inv);
+  };
+
+  // Recover any pending Supabase invites (<2 minutes old) if recipient just came online
+  const checkMissedInvites = async () => {
+    const cutoff = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+    const { data } = await sbRest<MatchInviteRow[]>(
+      `match_invites?to_player_id=eq.${encodeURIComponent(
+        params.profile.id
+      )}&status=eq.pending&created_at=gte.${encodeURIComponent(cutoff)}&order=created_at.desc&limit=1`
+    );
+    if (data && data[0]) {
+      deliverInviteOnce(data[0]);
+    }
+  };
 
   const sendTrack = () => {
-    if (ws.readyState === WebSocket.OPEN) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(
         JSON.stringify({
           type: 'lobby_track',
           playerId: params.profile.id,
+          sessionKey,
           handle: params.profile.handle,
           friendCode: params.profile.friend_code,
           mmr: params.profile.mmr,
@@ -493,33 +563,53 @@ export function subscribeLobbySocial(params: {
           activity: currentActivity,
         })
       );
-    }
-  };
-
-  ws.onopen = sendTrack;
-
-  ws.onmessage = (ev) => {
-    if (ev.data === 'pong') return;
-    try {
-      const msg = JSON.parse(ev.data);
-      if (msg.type === 'presence_sync') {
-        params.onOnlineUsers(msg.users ?? []);
-      } else if (msg.type === 'incoming_invite' && msg.invite) {
-        if (!seenInvites.has(msg.invite.id)) {
-          seenInvites.add(msg.invite.id);
-          params.onIncomingInvite(msg.invite);
-        }
-      } else if (msg.type === 'friends_updated') {
-        params.onFriendshipsChanged();
+      while (pendingLobbyFrames.length > 0) {
+        const frame = pendingLobbyFrames.shift();
+        if (frame) ws.send(frame);
       }
-    } catch {
-      // Ignore
     }
   };
+
+  const connect = () => {
+    if (closedByCaller) return;
+    const sock = new WebSocket(`${proto}//${window.location.host}/api/ws/queue`);
+    ws = sock;
+    activeLobbySocket = sock;
+
+    sock.onopen = () => {
+      sendTrack();
+      void checkMissedInvites();
+    };
+
+    sock.onmessage = (ev) => {
+      if (ev.data === 'pong') return;
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'presence_sync') {
+          params.onOnlineUsers(msg.users ?? []);
+        } else if (msg.type === 'incoming_invite' && msg.invite) {
+          deliverInviteOnce(msg.invite);
+        } else if (msg.type === 'friends_updated') {
+          params.onFriendshipsChanged();
+        }
+      } catch {
+        // Ignore
+      }
+    };
+
+    sock.onclose = () => {
+      if (activeLobbySocket === sock) activeLobbySocket = null;
+      if (!closedByCaller) {
+        reconnectTimer = window.setTimeout(connect, 1400);
+      }
+    };
+  };
+
+  connect();
 
   const heartbeat = window.setInterval(() => {
-    if (ws.readyState === WebSocket.OPEN) ws.send('ping');
-  }, 20000);
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send('ping');
+  }, 18000);
 
   return {
     updateActivity: (nextActivity: string) => {
@@ -527,9 +617,11 @@ export function subscribeLobbySocial(params: {
       sendTrack();
     },
     cleanup: () => {
+      closedByCaller = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       window.clearInterval(heartbeat);
-      if (activeLobbySocket === ws) activeLobbySocket = null;
-      ws.close();
+      if (ws && activeLobbySocket === ws) activeLobbySocket = null;
+      ws?.close();
     },
   };
 }

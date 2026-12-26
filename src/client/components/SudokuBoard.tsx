@@ -1,6 +1,7 @@
 import React from 'react';
 import { Snowflake } from 'lucide-react';
 import { CELL_PEERS, getCol, getRow, getSector } from '../../shared/sudokuEngine';
+import { FloatingCombatOverlay, type CombatPopupItem } from './ui/ArcadePrimitives';
 
 export interface SudokuBoardProps {
   givens: number[];
@@ -10,6 +11,8 @@ export interface SudokuBoardProps {
   onSelectCell: (index: number) => void;
   cellOwners?: ('given' | 'A' | 'B' | null)[];
   mySlot?: 'A' | 'B';
+  optimisticCells?: Set<number>;
+  combatPopups?: CombatPopupItem[];
   nexusCells?: number[];
   relicCells?: number[];
   frostCells?: number[];
@@ -32,6 +35,8 @@ export const SudokuBoard: React.FC<SudokuBoardProps> = ({
   onSelectCell,
   cellOwners,
   mySlot = 'A',
+  optimisticCells,
+  combatPopups = [],
   nexusCells = [],
   relicCells = [],
   frostCells = [],
@@ -59,7 +64,8 @@ export const SudokuBoard: React.FC<SudokuBoardProps> = ({
 
   return (
     <div className="board-wrapper">
-      <div className="sudoku-board" role="grid" aria-label="9 by 9 Sudoku Dominion Grid">
+      {combatPopups.length > 0 && <FloatingCombatOverlay items={combatPopups} />}
+      <div className="sudoku-board" role="grid" aria-label="9 by 9 Sudoku Arena Grid">
         {board.map((val, idx) => {
           const r = getRow(idx);
           const c = getCol(idx);
@@ -80,9 +86,10 @@ export const SudokuBoard: React.FC<SudokuBoardProps> = ({
           const hasConflict =
             val !== 0 && CELL_PEERS[idx].some((pIdx) => board[pIdx] === val);
 
+          const isOptimistic = Boolean(optimisticCells?.has(idx));
           const owner = cellOwners?.[idx];
-          const isMyOwner = owner && owner !== 'given' && owner === mySlot;
-          const isRivalOwner = owner && owner !== 'given' && owner !== mySlot;
+          const isMyOwner = isOptimistic || Boolean(owner && owner !== 'given' && owner === mySlot);
+          const isRivalOwner = !isOptimistic && Boolean(owner && owner !== 'given' && owner !== mySlot);
 
           const classes = [
             'sudoku-cell',
@@ -99,6 +106,7 @@ export const SudokuBoard: React.FC<SudokuBoardProps> = ({
             hasConflict ? 'is-conflict' : '',
             isMyOwner ? 'owner-a' : '',
             isRivalOwner ? 'owner-b' : '',
+            isOptimistic ? 'is-optimistic' : '',
             rivalFocusedSector === s ? 'rival-sector-focus' : '',
             errorCell === idx ? 'shake-error' : '',
           ]

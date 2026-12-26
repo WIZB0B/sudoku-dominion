@@ -1,6 +1,7 @@
 import React from 'react';
-import { Calendar, Grid, Sparkles } from 'lucide-react';
+import { Calendar, Flame, Grid3X3, Play, Shield, Sparkles } from 'lucide-react';
 import type { Difficulty } from '../../shared/types';
+import { ArcadeButton, SpotlightCard } from './ui/ArcadePrimitives';
 
 export interface ClassicViewProps {
   onStartClassic: (difficulty: Difficulty, customSeed?: string, label?: string) => void;
@@ -9,42 +10,52 @@ export interface ClassicViewProps {
 const TIERS: {
   id: Difficulty;
   title: string;
+  subtitle: string;
   clues: string;
   mistakes: number;
   techniques: string;
   accent: string;
+  variant: 'emerald' | 'cyan' | 'gold' | 'crimson';
 }[] = [
   {
     id: 'easy',
-    title: 'Easy — Initiate Flow',
-    clues: '40 Givens',
+    title: 'Initiate',
+    subtitle: 'Relaxed Flow',
+    clues: '40 Clues',
     mistakes: 5,
-    techniques: 'Cross-hatching, Full Houses, Naked & Hidden Singles.',
-    accent: '#10b981',
+    techniques: 'Fast cross-hatching, Full Houses, and crisp Naked & Hidden Singles.',
+    accent: '#34d399',
+    variant: 'emerald',
   },
   {
     id: 'medium',
-    title: 'Medium — Tactician Standard',
-    clues: '33 Givens',
+    title: 'Tactician',
+    subtitle: 'Arena Standard',
+    clues: '33 Clues',
     mistakes: 4,
-    techniques: 'Pointing Pairs, Box-Line Reduction, structured candidate scanning.',
-    accent: '#06b6d4',
+    techniques: 'Pointing Pairs, Box-Line Reduction, and clean candidate scanning.',
+    accent: '#22d3ee',
+    variant: 'cyan',
   },
   {
     id: 'hard',
-    title: 'Hard — Sovereign Trial',
-    clues: '28 Givens',
+    title: 'Champion',
+    subtitle: 'Tournament Grade',
+    clues: '28 Clues',
     mistakes: 3,
-    techniques: 'Naked & Hidden Pairs/Triples, multi-sector deduction chains.',
+    techniques: 'Naked & Hidden Pairs/Triples and multi-sector deduction chains.',
     accent: '#f59e0b',
+    variant: 'gold',
   },
   {
     id: 'very_hard',
-    title: 'Very Hard — Grandmaster Abyss',
-    clues: '24 Givens',
+    title: 'Grandmaster',
+    subtitle: 'Zero-Mercy Logic',
+    clues: '24 Clues',
     mistakes: 3,
-    techniques: 'Deep intersection synthesis, X-Wing patterns, surgical note discipline.',
-    accent: '#f43f5e',
+    techniques: 'Deep intersection synthesis, X-Wing patterns, and surgical note discipline.',
+    accent: '#fb7185',
+    variant: 'crimson',
   },
 ];
 
@@ -53,69 +64,99 @@ export const ClassicView: React.FC<ClassicViewProps> = ({ onStartClassic }) => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-      <div className="glass-panel" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
-        <div>
-          <span className="badge">
-            <Grid size={12} /> Traditional 9×9 Pure Logic
-          </span>
-          <h1 style={{ fontSize: '1.65rem', fontWeight: 800, marginTop: '0.4rem' }}>
-            Classic Sudoku Sanctuary
+      {/* Daily Trial Hero Stage */}
+      <SpotlightCard
+        accentColor="#f59e0b"
+        style={{
+          borderColor: 'var(--border-strong)',
+          background:
+            'linear-gradient(145deg, var(--surface-1), color-mix(in srgb, var(--surface-2) 82%, #f59e0b 18%))',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '1rem',
+        }}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+            <span className="badge" style={{ borderColor: '#f59e0b', color: '#facc15' }}>
+              <Flame size={12} /> Global Seed • {todayStr}
+            </span>
+            <span className="badge">
+              <Grid3X3 size={12} /> Single-Solution Pure Logic
+            </span>
+          </div>
+          <h1 className="arcade-title" style={{ fontSize: '1.55rem', fontWeight: 800 }}>
+            Daily Championship Grid
           </h1>
-          <p style={{ color: 'var(--text-secondary)', fontSize: '0.92rem' }}>
-            Every grid is deterministically generated and verified for a strict unique logical
-            solution—zero guessing required.
+          <p style={{ color: 'var(--text-secondary)', fontSize: '0.86rem', maxWidth: '560px' }}>
+            Every player faces the exact same 28-clue Championship board today. Test your clean solve speed with zero guessing.
           </p>
         </div>
 
-        <button
-          type="button"
-          className="primary-btn"
+        <ArcadeButton
+          variant="gold"
+          size="lg"
+          shimmer
           onClick={() =>
-            onStartClassic('hard', `daily-dominion-${todayStr}`, `Daily Challenge (${todayStr})`)
+            onStartClassic('hard', `daily-arena-${todayStr}`, `Daily Trial (${todayStr})`)
           }
         >
-          <Calendar size={16} /> Play Today’s Daily Grid ({todayStr})
-        </button>
-      </div>
+          <Calendar size={17} /> Play Daily Trial
+        </ArcadeButton>
+      </SpotlightCard>
 
+      {/* 4 Arcade Difficulty Medallions */}
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(245px, 1fr))',
           gap: '1rem',
         }}
       >
         {TIERS.map((tier) => (
-          <div
+          <SpotlightCard
             key={tier.id}
-            className="glass-panel"
+            accentColor={tier.accent}
             style={{
               display: 'flex',
               flexDirection: 'column',
-              gap: '0.75rem',
+              gap: '0.8rem',
               borderTop: `3px solid ${tier.accent}`,
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span className="badge" style={{ color: tier.accent }}>
-                {tier.clues}
+              <span className="badge tabular-nums" style={{ color: tier.accent, borderColor: tier.accent }}>
+                <Sparkles size={11} /> {tier.clues}
               </span>
-              <span style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
-                {tier.mistakes} Shields
+              <span className="badge tabular-nums">
+                <Shield size={11} color="var(--accent-danger)" /> {tier.mistakes} Shields
               </span>
             </div>
-            <h2 style={{ fontSize: '1.15rem', fontWeight: 700 }}>{tier.title}</h2>
-            <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', flex: 1, lineHeight: 1.45 }}>
+
+            <div>
+              <h2 className="arcade-title" style={{ fontSize: '1.25rem', fontWeight: 800 }}>
+                {tier.title}
+              </h2>
+              <div style={{ fontSize: '0.75rem', fontWeight: 700, color: tier.accent, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                {tier.subtitle}
+              </div>
+            </div>
+
+            <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', flex: 1, lineHeight: 1.45 }}>
               {tier.techniques}
             </p>
-            <button
-              type="button"
-              className="secondary-btn"
+
+            <ArcadeButton
+              variant={tier.variant}
+              size="md"
+              fullWidth
               onClick={() => onStartClassic(tier.id)}
             >
-              <Sparkles size={15} color={tier.accent} /> Launch {tier.id.replace('_', ' ').toUpperCase()}
-            </button>
-          </div>
+              <Play size={15} fill="currentColor" /> Start {tier.title}
+            </ArcadeButton>
+          </SpotlightCard>
         ))}
       </div>
     </div>

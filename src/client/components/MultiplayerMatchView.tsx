@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, m } from 'framer-motion';
 import confetti from 'canvas-confetti';
 import {
   ArrowLeft,
@@ -6,11 +7,13 @@ import {
   Check,
   Clock,
   Copy,
+  Flag,
   MessageSquare,
   RotateCcw,
   Share2,
   Shield,
   Users,
+  Wifi,
   Zap,
 } from 'lucide-react';
 import {
@@ -23,88 +26,143 @@ import {
 } from '../../shared/sudokuEngine';
 import type { CardId, PublicRoomSnapshot } from '../../shared/types';
 import { soundEngine } from '../audio/soundEngine';
-import { connectMatchRoomSocket } from '../services/multiplayerSocket';
+import {
+  connectMatchRoomSocket,
+  type RoomLaunchSpec,
+} from '../services/multiplayerSocket';
 import type { PlayerProfile } from '../services/supabaseClient';
 import { SudokuBoard } from './SudokuBoard';
 import { NumberPad } from './NumberPad';
 import { TacticalDeckBar } from './TacticalDeckBar';
+import {
+  ArcadeButton,
+  SpotlightCard,
+  type CombatPopupItem,
+} from './ui/ArcadePrimitives';
 
 export interface MultiplayerMatchViewProps {
-  roomCode: string;
-  autoSpawnBot?: boolean;
+  launchSpec: RoomLaunchSpec;
   profile: PlayerProfile;
   onExit: () => void;
   onOpenFriendsToInvite: (roomCode: string) => void;
   onMatchFinishedRefreshProfile: () => void;
 }
 
-const QUICK_EMOTES = ['Nice deduction!', 'Sector contested!', 'Close duel!', 'Good game!'];
+const QUICK_EMOTES = ['Nice solve!', 'My sector!', 'Close duel!', 'GG!'];
 
 export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
-  roomCode,
-  autoSpawnBot = false,
+  launchSpec,
   profile,
   onExit,
   onOpenFriendsToInvite,
   onMatchFinishedRefreshProfile,
 }) => {
+  const { roomCode } = launchSpec;
+
   const [snapshot, setSnapshot] = useState<PublicRoomSnapshot | null>(null);
   const [mySlot, setMySlot] = useState<'A' | 'B' | 'spectator'>('A');
+  const [pingMs, setPingMs] = useState<number | null>(null);
+
   const [selectedCell, setSelectedCell] = useState<number | null>(40);
   const [noteMode, setNoteMode] = useState<boolean>(false);
   const [notes, setNotes] = useState<Record<number, number[]>>({});
+  const [optimisticDigits, setOptimisticDigits] = useState<Record<number, number>>({});
+  const [combatPopups, setCombatPopups] = useState<CombatPopupItem[]>([]);
+
   const [hintCell, setHintCell] = useState<number | null>(null);
   const [errorCell, setErrorCell] = useState<number | null>(null);
   const [emoteToast, setEmoteToast] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
+  const [confirmForfeit, setConfirmForfeit] = useState<boolean>(false);
   const [nowTs, setNowTs] = useState<number>(Date.now());
   const [clockOffset, setClockOffset] = useState<number>(0);
 
+  // Refs prevent WebSocket teardown when mySlot or profile updates mid-match!
   const socketRef = useRef<ReturnType<typeof connectMatchRoomSocket> | null>(null);
-  const autoBotTriggeredRef = useRef<boolean>(false);
+  const mySlotRef = useRef<'A' | 'B' | 'spectator'>('A');
+  const profileRef = useRef<PlayerProfile>(profile);
+  const launchSpecRef = useRef<RoomLaunchSpec>(launchSpec);
   const celebratedRef = useRef<boolean>(false);
+  const moveSeqRef = useRef<number>(1);
+  const lastCountdownBeepRef = useRef<number | null>(null);
 
-  useEffect(() => {
-    const tick = window.setInterval(() => setNowTs(Date.now()), 200);
-    return () => window.clearInterval(tick);
+  profileRef.current = profile;
+  launchSpecRef.current = launchSpec;
+
+  const pushPopup = useCallback((text: string, tone: CombatPopupItem['tone']) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setCombatPopups((prev) => [...prev.slice(-3), { id, text, tone }]);
+    window.setTimeout(() => {
+      setCombatPopups((prev) => prev.filter((p) => p.id !== id));
+    }, 900);
   }, []);
 
   useEffect(() => {
+    const tick = window.setInterval(() => setNowTs(Date.now()), 150);
+    return () => window.clearInterval(tick);
+  }, []);
+
+  // Stable single-connection WebSocket per roomCode (0-RTT query-param join!)
+  useEffect(() => {
     celebratedRef.current = false;
-    autoBotTriggeredRef.current = false;
+    setSnapshot(null);
+    setOptimisticDigits({});
+    setNotes({});
+    setConfirmForfeit(false);
+
+    const p = profileRef.current;
+    const spec = launchSpecRef.current;
 
     const conn = connectMatchRoomSocket({
       roomCode,
-      onOpen: () => {
-        conn.send({
-          type: 'join',
-          playerId: profile.id,
-          handle: profile.handle,
-          crest: profile.crest,
-          mmr: profile.mmr,
-          rankTier: profile.rank_tier,
-          equippedCards: profile.equipped_cards,
-        });
+      queueType: spec.queueType,
+      rulesMode: spec.rulesMode,
+      difficulty: spec.difficulty,
+      cardsEnabled: spec.cardsEnabled,
+      autoBot: spec.autoBot,
+      player: {
+        id: p.id,
+        handle: p.handle,
+        crest: p.crest,
+        mmr: p.mmr,
+        rankTier: p.rank_tier,
+        equippedCards: p.equipped_cards,
       },
+      onPingMs: (ms) => setPingMs(ms),
       onMessage: (msg) => {
         if (msg.type === 'snapshot') {
+          mySlotRef.current = msg.assignedSlot;
+          setMySlot(msg.assignedSlot);
           setSnapshot(msg.snapshot);
           setClockOffset(msg.snapshot.serverNow - Date.now());
-          setMySlot(msg.assignedSlot);
-          if (
-            autoSpawnBot &&
-            !autoBotTriggeredRef.current &&
-            msg.snapshot.status === 'waiting' &&
-            !msg.snapshot.players.B
-          ) {
-            autoBotTriggeredRef.current = true;
-            conn.send({ type: 'add_bot' });
+          if (msg.snapshot.status === 'countdown') {
+            setOptimisticDigits({});
           }
+        } else if (msg.type === 'focus_update') {
+          setSnapshot((prev) => {
+            if (!prev) return prev;
+            const target = prev.players[msg.slot];
+            if (!target) return prev;
+            return {
+              ...prev,
+              players: {
+                ...prev.players,
+                [msg.slot]: { ...target, focusedSector: msg.sector },
+              },
+            };
+          });
         } else if (msg.type === 'move_result') {
           setSnapshot(msg.snapshot);
           setClockOffset(msg.snapshot.serverNow - Date.now());
+          setOptimisticDigits((prev) => {
+            if (!(msg.cellIndex in prev)) return prev;
+            const next = { ...prev };
+            delete next[msg.cellIndex];
+            return next;
+          });
+
+          const curSlot = mySlotRef.current;
           if (msg.correct) {
-            // Prune peer notes on our board
             if (msg.digit) {
               setNotes((prev) => {
                 const next = { ...prev };
@@ -117,35 +175,64 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
                 return next;
               });
             }
-            if (msg.triadCaptured || msg.sectorCaptured !== undefined) {
-              soundEngine.playSectorCapture(Boolean(msg.triadCaptured));
-            } else if (msg.slot === mySlot) {
-              const me = msg.snapshot.players[msg.slot];
-              soundEngine.playPlace(
-                me?.combo ?? 1,
-                msg.snapshot.nexusCells.includes(msg.cellIndex)
+
+            if (msg.triadCaptured) {
+              soundEngine.playSectorCapture(true);
+              pushPopup(
+                msg.slot === curSlot ? 'TRIAD SWEEP +250!' : 'RIVAL TRIAD!',
+                msg.slot === curSlot ? 'gold' : 'crimson'
+              );
+            } else if (msg.sectorCaptured !== undefined) {
+              soundEngine.playSectorCapture(false);
+              pushPopup(
+                msg.slot === curSlot
+                  ? `SECTOR ${msg.sectorCaptured + 1} CAPTURED!`
+                  : `RIVAL TOOK SECTOR ${msg.sectorCaptured + 1}`,
+                msg.slot === curSlot ? 'emerald' : 'crimson'
+              );
+            } else if (msg.slot === curSlot) {
+              const meState = msg.snapshot.players[msg.slot];
+              const isNexus = msg.snapshot.nexusCells.includes(msg.cellIndex);
+              soundEngine.playPlace(meState?.combo ?? 1, isNexus);
+              pushPopup(
+                isNexus
+                  ? `+${msg.pointsDelta} NEXUS!`
+                  : (meState?.combo ?? 1) > 1
+                  ? `+${msg.pointsDelta} (${meState?.combo}× COMBO)`
+                  : `+${msg.pointsDelta}`,
+                isNexus ? 'gold' : 'cyan'
               );
             }
-          } else if (msg.slot === mySlot) {
+          } else if (msg.slot === curSlot) {
             soundEngine.playMistake();
             setErrorCell(msg.cellIndex);
+            pushPopup(`OVERHEAT ${msg.pointsDelta}`, 'crimson');
             window.setTimeout(() => setErrorCell(null), 350);
           }
         } else if (msg.type === 'card_cast') {
           setSnapshot(msg.snapshot);
           setClockOffset(msg.snapshot.serverNow - Date.now());
-          const isEnemy = msg.effect.casterSlot !== mySlot;
+          const curSlot = mySlotRef.current;
+          const isEnemy = msg.effect.casterSlot !== curSlot;
           soundEngine.playCardCast(isEnemy);
+          pushPopup(
+            isEnemy ? `${msg.casterHandle}: ${msg.cardName}!` : `${msg.cardName} ACTIVATED!`,
+            isEnemy ? 'crimson' : 'gold'
+          );
 
-          if (msg.effect.cardId === 'logic_lens' && msg.effect.casterSlot === mySlot && msg.logicHintCell !== undefined) {
+          if (
+            msg.effect.cardId === 'logic_lens' &&
+            msg.effect.casterSlot === curSlot &&
+            msg.logicHintCell !== undefined
+          ) {
             const target = msg.logicHintCell;
             setHintCell(target);
             setSelectedCell(target);
             const activeB =
               msg.snapshot.rulesMode === 'sprint' &&
-              (mySlot === 'A' || mySlot === 'B') &&
-              msg.snapshot.players[mySlot]?.sprintBoard
-                ? msg.snapshot.players[mySlot]!.sprintBoard!
+              (curSlot === 'A' || curSlot === 'B') &&
+              msg.snapshot.players[curSlot]?.sprintBoard
+                ? msg.snapshot.players[curSlot]!.sprintBoard!
                 : msg.snapshot.board;
             const secCells = getSectorCells(getSector(target));
             setNotes((prev) => {
@@ -169,7 +256,7 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
     return () => {
       conn.close();
     };
-  }, [roomCode, autoSpawnBot, profile, mySlot]);
+  }, [roomCode, pushPopup]);
 
   const serverTimeNow = nowTs + clockOffset;
 
@@ -178,33 +265,68 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
   const rivalSlot: 'A' | 'B' = mySlot === 'B' ? 'A' : 'B';
   const rival = snapshot?.players[rivalSlot] ?? null;
 
+  // Countdown audio ticks & Victory fanfare
+  const countdownSec = snapshot?.countdownEndsAt
+    ? Math.max(0, Math.ceil((snapshot.countdownEndsAt - serverTimeNow) / 1000))
+    : 3;
+
+  useEffect(() => {
+    if (snapshot?.status === 'countdown') {
+      celebratedRef.current = false;
+      setNotes({});
+      setHintCell(null);
+      setConfirmForfeit(false);
+      if (countdownSec >= 1 && lastCountdownBeepRef.current !== countdownSec) {
+        lastCountdownBeepRef.current = countdownSec;
+        soundEngine.playCountdownTick(false);
+      }
+    } else if (snapshot?.status === 'active' && lastCountdownBeepRef.current !== 0) {
+      if (lastCountdownBeepRef.current !== null) {
+        soundEngine.playCountdownTick(true);
+        pushPopup('FIGHT!', 'gold');
+      }
+      lastCountdownBeepRef.current = 0;
+    }
+  }, [snapshot?.status, countdownSec, pushPopup]);
+
   useEffect(() => {
     if (snapshot?.status === 'finished' && !celebratedRef.current) {
       celebratedRef.current = true;
       onMatchFinishedRefreshProfile();
       if (snapshot.winnerSlot === mySlot) {
         soundEngine.playVictory();
-        confetti({ particleCount: 80, spread: 70, origin: { y: 0.6 } });
+        confetti({ particleCount: 90, spread: 72, origin: { y: 0.6 } });
       }
-    }
-    if (snapshot?.status === 'countdown') {
-      celebratedRef.current = false;
-      setNotes({});
-      setHintCell(null);
     }
   }, [snapshot?.status, snapshot?.winnerSlot, mySlot, onMatchFinishedRefreshProfile]);
 
-  const displayBoard = useMemo(() => {
-    if (!snapshot) return new Array<number>(81).fill(0);
-    if (
+  const { displayBoard, optimisticCellSet } = useMemo(() => {
+    if (!snapshot) {
+      return { displayBoard: new Array<number>(81).fill(0), optimisticCellSet: new Set<number>() };
+    }
+    const base =
       snapshot.rulesMode === 'sprint' &&
       (mySlot === 'A' || mySlot === 'B') &&
       snapshot.players[mySlot]?.sprintBoard
-    ) {
-      return snapshot.players[mySlot]!.sprintBoard!;
+        ? snapshot.players[mySlot]!.sprintBoard!
+        : snapshot.board;
+
+    const optKeys = Object.keys(optimisticDigits);
+    if (optKeys.length === 0) {
+      return { displayBoard: base, optimisticCellSet: new Set<number>() };
     }
-    return snapshot.board;
-  }, [snapshot, mySlot]);
+
+    const merged = [...base];
+    const optSet = new Set<number>();
+    for (const k of optKeys) {
+      const idx = Number(k);
+      if (merged[idx] === 0) {
+        merged[idx] = optimisticDigits[idx];
+        optSet.add(idx);
+      }
+    }
+    return { displayBoard: merged, optimisticCellSet: optSet };
+  }, [snapshot, mySlot, optimisticDigits]);
 
   const activeEffects = useMemo(
     () => (snapshot?.activeEffects ?? []).filter((e) => e.expiresAt > serverTimeNow),
@@ -270,17 +392,23 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
 
       if (cryoLockedAgainstMe.includes(selectedCell)) {
         soundEngine.playMistake();
+        pushPopup('CRYO LOCKED!', 'crimson');
         return;
       }
 
+      // 0ms Optimistic Local Render + Immediate Tactile Feedback!
+      const seq = moveSeqRef.current++;
+      soundEngine.playSelect();
+      setOptimisticDigits((prev) => ({ ...prev, [selectedCell]: digit }));
       setHintCell((hc) => (hc === selectedCell ? null : hc));
       socketRef.current?.send({
         type: 'place_digit',
         cellIndex: selectedCell,
         digit,
+        seq,
       });
     },
-    [snapshot, selectedCell, displayBoard, lockoutRemainingSec, noteMode, cryoLockedAgainstMe]
+    [snapshot, selectedCell, displayBoard, lockoutRemainingSec, noteMode, cryoLockedAgainstMe, pushPopup]
   );
 
   const handleErase = useCallback(() => {
@@ -300,7 +428,7 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
     [selectedCell]
   );
 
-  // Keyboard support in live multiplayer
+  // Keyboard controls
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement) return;
@@ -344,9 +472,11 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
 
   if (!snapshot) {
     return (
-      <div className="glass-panel" style={{ textAlign: 'center', padding: '3rem' }}>
-        Connecting to Cloudflare Durable Object Room <strong className="tabular-nums">{roomCode}</strong>...
-      </div>
+      <SpotlightCard style={{ textAlign: 'center', padding: '3rem 1.5rem' }}>
+        <div className="arcade-title" style={{ fontSize: '1.35rem', fontWeight: 800 }}>
+          Entering Arena Room <span className="tabular-nums" style={{ color: 'var(--accent-primary)' }}>{roomCode}</span>...
+        </div>
+      </SpotlightCard>
     );
   }
 
@@ -358,9 +488,6 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
   const timeLeftSec = snapshot.endsAt
     ? Math.max(0, Math.ceil((snapshot.endsAt - serverTimeNow) / 1000))
     : 360;
-  const countdownSec = snapshot.countdownEndsAt
-    ? Math.max(1, Math.ceil((snapshot.countdownEndsAt - serverTimeNow) / 1000))
-    : 3;
 
   const latestTelemetry = snapshot.telemetryFeed[0];
   const mySectors = snapshot.sectorOwners.filter((o) => o === mySlot).length;
@@ -368,7 +495,54 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
-      {/* Duel Top Tug-of-War & Sector Matrix HUD */}
+      {/* Full-Screen Arcade 3-2-1 Countdown Overlay */}
+      <AnimatePresence>
+        {snapshot.status === 'countdown' && (
+          <m.div
+            key="countdown-overlay"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="arcade-countdown-overlay"
+          >
+            <m.div
+              key={countdownSec}
+              initial={{ scale: 0.45, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 1.5, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 450, damping: 24 }}
+              style={{ textAlign: 'center' }}
+            >
+              <div
+                className="arcade-title tabular-nums"
+                style={{
+                  fontSize: '5.5rem',
+                  fontWeight: 800,
+                  color: '#fde047',
+                  textShadow: '0 0 36px rgba(250, 204, 21, 0.75)',
+                  lineHeight: 1,
+                }}
+              >
+                {Math.max(1, countdownSec)}
+              </div>
+              <div
+                className="arcade-title"
+                style={{
+                  fontSize: '1.15rem',
+                  fontWeight: 800,
+                  color: '#fff',
+                  marginTop: '0.5rem',
+                  letterSpacing: '0.12em',
+                }}
+              >
+                {me?.handle ?? 'YOU'} VS {rival?.handle ?? 'RIVAL'}
+              </div>
+            </m.div>
+          </m.div>
+        )}
+      </AnimatePresence>
+
+      {/* Top PvP Tug-of-War & 3x3 Sector Scoreboard */}
       <div className="duel-hud">
         <div
           style={{
@@ -379,31 +553,55 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
             gap: '0.5rem',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
             <button type="button" className="icon-btn" onClick={onExit}>
-              <ArrowLeft size={15} /> Leave
+              <ArrowLeft size={15} /> Lobby
             </button>
-            <span className="badge tabular-nums">ROOM {snapshot.roomCode}</span>
+            <span className="badge tabular-nums">PIN {snapshot.roomCode}</span>
             <span className="badge">
-              {snapshot.queueType.toUpperCase()} • {snapshot.rulesMode.toUpperCase()}
+              {snapshot.rulesMode.toUpperCase()} • {snapshot.difficulty.replace('_', ' ').toUpperCase()}
+              {(snapshot.roundNumber ?? 1) > 1 ? ` • R${snapshot.roundNumber}` : ''}
             </span>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
             {emoteToast && (
-              <span className="badge" style={{ borderColor: 'var(--accent-primary)' }}>
+              <span className="badge" style={{ borderColor: 'var(--accent-primary)', color: 'var(--accent-primary)' }}>
                 {emoteToast}
+              </span>
+            )}
+            {pingMs !== null && (
+              <span className="badge tabular-nums" style={{ color: 'var(--accent-success)' }} title="Live Arena Ping">
+                <Wifi size={11} /> {pingMs}ms
               </span>
             )}
             <span className="badge tabular-nums" style={{ fontSize: '0.84rem' }}>
               <Clock size={13} />{' '}
               {Math.floor(timeLeftSec / 60)}:{String(timeLeftSec % 60).padStart(2, '0')}
             </span>
+            {snapshot.status === 'active' && (
+              <button
+                type="button"
+                className="danger-btn"
+                style={{ padding: '0.28rem 0.6rem', fontSize: '0.72rem' }}
+                onClick={() => {
+                  if (!confirmForfeit) {
+                    setConfirmForfeit(true);
+                    window.setTimeout(() => setConfirmForfeit(false), 3500);
+                  } else {
+                    socketRef.current?.send({ type: 'forfeit' });
+                    setConfirmForfeit(false);
+                  }
+                }}
+              >
+                <Flag size={12} /> {confirmForfeit ? 'Tap Confirm' : 'Forfeit'}
+              </button>
+            )}
           </div>
         </div>
 
         <div className="duel-players-row">
-          {/* Self (Cyan Crest) */}
+          {/* Player Crest (Cyan) */}
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
               <span
@@ -412,25 +610,29 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
                   height: 10,
                   borderRadius: '50%',
                   background: 'var(--crest-cyan)',
+                  boxShadow: '0 0 8px var(--crest-cyan)',
                 }}
               />
               <span style={{ fontWeight: 800, fontSize: '1.02rem' }}>
-                {me?.handle ?? profile.handle} (You)
+                {me?.handle ?? profile.handle}
               </span>
               {(me?.combo ?? 0) > 1 && (
-                <span className="badge" style={{ color: 'var(--accent-secondary)' }}>
-                  {me?.combo}× Combo
+                <span className="badge" style={{ color: '#facc15', borderColor: '#f59e0b' }}>
+                  {me?.combo}× COMBO
                 </span>
               )}
             </div>
-            <div className="tabular-nums" style={{ fontSize: '1.45rem', fontWeight: 800, color: 'var(--crest-cyan)' }}>
-              {myScore} <span style={{ fontSize: '0.78rem', fontWeight: 600 }}>pts • {mySectors} Sectors</span>
+            <div className="tabular-nums" style={{ fontSize: '1.48rem', fontWeight: 800, color: 'var(--crest-cyan)' }}>
+              {myScore}{' '}
+              <span style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
+                PTS • {mySectors}/9 SECTORS
+              </span>
             </div>
           </div>
 
           {/* Center 3x3 Mini-Sector Ownership Matrix */}
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px' }}>
-            <div className="mini-sector-map" title="3x3 Sector Ownership Map">
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '3px' }}>
+            <div className="mini-sector-map" title="3x3 Sector Control">
               {snapshot.sectorOwners.map((owner, sIdx) => (
                 <div
                   key={sIdx}
@@ -441,12 +643,12 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
                 />
               ))}
             </div>
-            <span style={{ fontSize: '0.65rem', color: 'var(--text-muted)', fontWeight: 700 }}>
-              SECTORS
+            <span className="arcade-title" style={{ fontSize: '0.62rem', color: 'var(--text-muted)', fontWeight: 800 }}>
+              TURF
             </span>
           </div>
 
-          {/* Rival (Crimson Crest) */}
+          {/* Rival Crest (Crimson) */}
           <div style={{ textAlign: 'right' }}>
             <div
               style={{
@@ -460,13 +662,13 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
               {rival && (
                 <span
                   className="badge tabular-nums"
-                  title="Rival Focus Energy — watch out for Card casts at 4-5⚡!"
+                  title="Rival Focus Mana"
                 >
-                  <Zap size={11} color="var(--accent-secondary)" /> {rival.energy}⚡
+                  <Zap size={11} color="#facc15" /> {rival.energy}⚡
                 </span>
               )}
               <span style={{ fontWeight: 800, fontSize: '1.02rem' }}>
-                {rival ? rival.handle : 'Awaiting Rival...'}
+                {rival ? rival.handle : 'Waiting for Rival...'}
               </span>
               <span
                 style={{
@@ -474,13 +676,14 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
                   height: 10,
                   borderRadius: '50%',
                   background: 'var(--crest-crimson)',
+                  boxShadow: '0 0 8px var(--crest-crimson)',
                 }}
               />
             </div>
-            <div className="tabular-nums" style={{ fontSize: '1.45rem', fontWeight: 800, color: 'var(--crest-crimson)' }}>
+            <div className="tabular-nums" style={{ fontSize: '1.48rem', fontWeight: 800, color: 'var(--crest-crimson)' }}>
               {rivalScore}{' '}
-              <span style={{ fontSize: '0.78rem', fontWeight: 600 }}>
-                pts • {rivalSectors} Sectors
+              <span style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
+                PTS • {rivalSectors}/9 SECTORS
               </span>
             </div>
           </div>
@@ -491,14 +694,13 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
           <div className="tug-fill-b" style={{ width: `${100 - myPct}%` }} />
         </div>
 
-        {/* Live Telemetry Callout Strip */}
         {latestTelemetry && (
           <div
             style={{
               background: 'var(--surface-2)',
               borderRadius: '10px',
-              padding: '0.45rem 0.8rem',
-              fontSize: '0.82rem',
+              padding: '0.42rem 0.8rem',
+              fontSize: '0.8rem',
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
@@ -506,7 +708,7 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
             }}
           >
             <span>
-              <strong>LIVE:</strong> {latestTelemetry.headline}{' '}
+              <strong>ARENA:</strong> {latestTelemetry.headline}{' '}
               {latestTelemetry.detail ? `— ${latestTelemetry.detail}` : ''}
             </span>
             {activeEffects.some((e) => e.cardId === 'aegis_ward' && e.casterSlot === mySlot) && (
@@ -518,10 +720,10 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
         )}
       </div>
 
-      {/* Waiting Room Invite / Bot Sparring Banner */}
+      {/* Waiting Room Challenger Invite Bar */}
       {snapshot.status === 'waiting' && (
-        <div
-          className="glass-panel"
+        <SpotlightCard
+          accentColor="var(--accent-primary)"
           style={{
             borderColor: 'var(--accent-primary)',
             display: 'flex',
@@ -532,54 +734,42 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
           }}
         >
           <div>
-            <div style={{ fontWeight: 800, fontSize: '1.08rem' }}>
-              Room Code: <span className="tabular-nums" style={{ color: 'var(--accent-primary)' }}>{roomCode}</span> — Waiting for Challenger
+            <div className="arcade-title" style={{ fontWeight: 800, fontSize: '1.15rem' }}>
+              Room PIN:{' '}
+              <span className="tabular-nums" style={{ color: 'var(--accent-primary)', letterSpacing: '0.08em' }}>
+                {roomCode}
+              </span>{' '}
+              — Ready for Challenger
             </div>
-            <div style={{ fontSize: '0.83rem', color: 'var(--text-secondary)' }}>
-              Share this Room Code or invite link with a friend, send a direct invite from your
-              Friends list, or spawn an AI Rival Bot immediately!
+            <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
+              Share this invite link or 6-letter PIN with a friend, beam an instant duel invite, or spar an AI Rival right now!
             </div>
           </div>
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-            <button type="button" className="secondary-btn" onClick={copyShareInvite}>
-              {copiedCode ? <Check size={15} /> : <Copy size={15} />}
+            <ArcadeButton variant="cyan" size="sm" onClick={copyShareInvite}>
+              {copiedCode ? <Check size={14} /> : <Copy size={14} />}
               {copiedCode ? 'Invite Link Copied!' : 'Copy Invite Link'}
-            </button>
-            <button
-              type="button"
-              className="secondary-btn"
+            </ArcadeButton>
+            <ArcadeButton
+              variant="emerald"
+              size="sm"
               onClick={() => onOpenFriendsToInvite(roomCode)}
             >
-              <Users size={15} /> Invite Online Friend
-            </button>
-            <button
-              type="button"
-              className="primary-btn"
+              <Users size={14} /> Challenge Friend
+            </ArcadeButton>
+            <ArcadeButton
+              variant="gold"
+              size="sm"
+              shimmer
               onClick={() => socketRef.current?.send({ type: 'add_bot' })}
             >
-              <Bot size={16} /> Spar Rival Bot Now
-            </button>
+              <Bot size={15} /> Battle Rival Bot
+            </ArcadeButton>
           </div>
-        </div>
+        </SpotlightCard>
       )}
 
-      {/* 3-2-1 Sync Countdown Banner */}
-      {snapshot.status === 'countdown' && (
-        <div
-          className="glass-panel"
-          style={{
-            textAlign: 'center',
-            borderColor: 'var(--accent-secondary)',
-            padding: '1.1rem',
-          }}
-        >
-          <span style={{ fontSize: '1.25rem', fontWeight: 800 }}>
-            Challenger Locked! Duel starts in <span className="tabular-nums">{countdownSec}</span>...
-          </span>
-        </div>
-      )}
-
-      {/* 2-Column Arena */}
+      {/* 2-Column 9x9 Arena Stage */}
       <div className="sudoku-stage-layout">
         <SudokuBoard
           givens={snapshot.givens}
@@ -589,6 +779,8 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
           onSelectCell={handleSelectCell}
           cellOwners={snapshot.rulesMode === 'dominion' ? snapshot.cellOwners : undefined}
           mySlot={mySlot === 'B' ? 'B' : 'A'}
+          optimisticCells={optimisticCellSet}
+          combatPopups={combatPopups}
           nexusCells={snapshot.nexusCells}
           cryoLockedCells={cryoLockedAgainstMe}
           shroudedSector={shroudedSectorAgainstMe}
@@ -624,8 +816,8 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
 
           {/* Quick Emotes & Share Bar */}
           <div className="glass-panel" style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-            <div style={{ fontSize: '0.76rem', fontWeight: 700, color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-              <MessageSquare size={13} /> Sportsmanlike Callouts
+            <div className="arcade-title" style={{ fontSize: '0.75rem', fontWeight: 800, color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+              <MessageSquare size={13} /> Arena Emotes
             </div>
             <div style={{ display: 'flex', gap: '0.38rem', flexWrap: 'wrap' }}>
               {QUICK_EMOTES.map((txt) => (
@@ -633,7 +825,7 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
                   key={txt}
                   type="button"
                   className="icon-btn"
-                  style={{ fontSize: '0.73rem', padding: '0.32rem 0.55rem' }}
+                  style={{ fontSize: '0.73rem', padding: '0.32rem 0.58rem' }}
                   onClick={() => socketRef.current?.send({ type: 'emote', text: txt })}
                 >
                   {txt}
@@ -642,11 +834,11 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
               <button
                 type="button"
                 className="icon-btn"
-                style={{ fontSize: '0.73rem', padding: '0.32rem 0.55rem' }}
+                style={{ fontSize: '0.73rem', padding: '0.32rem 0.58rem' }}
                 onClick={copyShareInvite}
-                title="Copy Room Link"
+                title="Copy Room Invite Link"
               >
-                <Share2 size={12} /> Link
+                <Share2 size={12} /> Share
               </button>
             </div>
           </div>
@@ -656,18 +848,24 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
       {/* Post-Match Result Modal */}
       {snapshot.status === 'finished' && (
         <div className="modal-backdrop">
-          <div className="modal-card" style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          <m.div
+            initial={{ scale: 0.86, opacity: 0 }}
+            animate={{ scale: 1, opacity: 1 }}
+            transition={{ type: 'spring', stiffness: 420, damping: 28 }}
+            className="modal-card"
+            style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '1rem' }}
+          >
             <span className="badge" style={{ alignSelf: 'center' }}>
-              {snapshot.queueType.toUpperCase()} RESULT
+              {snapshot.queueType.toUpperCase()} MATCH COMPLETE
             </span>
-            <h2 style={{ fontSize: '1.8rem', fontWeight: 800 }}>
+            <h2 className="arcade-title" style={{ fontSize: '1.9rem', fontWeight: 800 }}>
               {snapshot.winnerSlot === 'draw'
-                ? 'Honored Draw!'
+                ? 'Arena Draw!'
                 : snapshot.winnerSlot === mySlot
-                ? 'Dominion Victory!'
-                : 'Defeat — Well Fought!'}
+                ? 'Victory!'
+                : 'Defeat — GG!'}
             </h2>
-            <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)' }}>
+            <p style={{ fontSize: '0.86rem', color: 'var(--text-secondary)' }}>
               {snapshot.winReason}
             </p>
 
@@ -678,16 +876,17 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
                 gap: '0.75rem',
                 background: 'var(--surface-2)',
                 padding: '0.95rem',
-                borderRadius: '14px',
+                borderRadius: '16px',
+                border: '1px solid var(--border-subtle)',
               }}
             >
               <div>
-                <div style={{ fontWeight: 700 }}>{me?.handle ?? 'You'}</div>
-                <div className="tabular-nums" style={{ fontSize: '1.4rem', fontWeight: 800, color: 'var(--crest-cyan)' }}>
+                <div style={{ fontWeight: 800 }}>{me?.handle ?? 'You'}</div>
+                <div className="tabular-nums" style={{ fontSize: '1.45rem', fontWeight: 800, color: 'var(--crest-cyan)' }}>
                   {myScore} pts
                 </div>
-                <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
-                  {mySectors} Sectors • {me?.cellsSolved ?? 0} Cells • {me?.mistakes ?? 0} Errors
+                <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                  {mySectors} Sectors • {me?.cellsSolved ?? 0} Cells • {me?.mistakes ?? 0} Miss
                 </div>
                 {snapshot.mmrDeltas && (mySlot === 'A' || mySlot === 'B') && snapshot.mmrDeltas[mySlot] !== 0 && (
                   <div
@@ -708,29 +907,30 @@ export const MultiplayerMatchView: React.FC<MultiplayerMatchViewProps> = ({
               </div>
 
               <div>
-                <div style={{ fontWeight: 700 }}>{rival?.handle ?? 'Rival'}</div>
-                <div className="tabular-nums" style={{ fontSize: '1.4rem', fontWeight: 800, color: 'var(--crest-crimson)' }}>
+                <div style={{ fontWeight: 800 }}>{rival?.handle ?? 'Rival'}</div>
+                <div className="tabular-nums" style={{ fontSize: '1.45rem', fontWeight: 800, color: 'var(--crest-crimson)' }}>
                   {rivalScore} pts
                 </div>
-                <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
-                  {rivalSectors} Sectors • {rival?.cellsSolved ?? 0} Cells • {rival?.mistakes ?? 0} Errors
+                <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                  {rivalSectors} Sectors • {rival?.cellsSolved ?? 0} Cells • {rival?.mistakes ?? 0} Miss
                 </div>
               </div>
             </div>
 
             <div style={{ display: 'flex', gap: '0.65rem', justifyContent: 'center' }}>
-              <button type="button" className="secondary-btn" onClick={onExit}>
-                Back to Arena
-              </button>
-              <button
-                type="button"
-                className="primary-btn"
+              <ArcadeButton variant="neutral" size="md" onClick={onExit}>
+                Arena Lobby
+              </ArcadeButton>
+              <ArcadeButton
+                variant="gold"
+                size="md"
+                shimmer
                 onClick={() => socketRef.current?.send({ type: 'rematch' })}
               >
-                <RotateCcw size={15} /> Play Rematch
-              </button>
+                <RotateCcw size={15} /> Instant Rematch
+              </ArcadeButton>
             </div>
-          </div>
+          </m.div>
         </div>
       )}
     </div>
